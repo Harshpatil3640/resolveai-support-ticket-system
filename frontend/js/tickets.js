@@ -98,6 +98,9 @@ let searchDebounce;
 // Currently selected ticket in the details modal.
 let activeTicket = null;
 
+// Staff-only AI explanation panel in the details modal (ai_explanation.js).
+let aiExplanationPanel = null;
+
 // Snapshot of the ticket taken when the edit form was opened.
 let editSnapshot = null;
 
@@ -717,6 +720,9 @@ function getTicketDetailsModal() {
                                 <p id="detailConfidence" class="mb-0"></p>
                             </div>
 
+                            <!-- STAFF: AI EXPLANATION (ai_explanation.js) -->
+                            <div class="col-12 d-none" id="detailAiExplanationGroup"></div>
+
                             <div class="col-6">
                                 <small class="text-secondary">
                                     Created
@@ -1227,6 +1233,19 @@ function getTicketDetailsModal() {
         loadOlderMessages
     );
 
+    // Staff: "Why this suggestion?" (loaded only when opened).
+    const explanationGroup = modal.querySelector("#detailAiExplanationGroup");
+
+    if (explanationGroup && window.ResolveAIExplanation) {
+
+        aiExplanationPanel = window.ResolveAIExplanation.createPanel({
+            request: url => apiRequest(url, {}, "Unable to load the AI explanation.")
+        });
+
+        explanationGroup.append(aiExplanationPanel.element);
+
+    }
+
     // Bootstrap displays the modal only after its backdrop has faded in,
     // so a conversation that loaded sooner is scrolled to its latest
     // message once the modal is shown.
@@ -1243,6 +1262,7 @@ function getTicketDetailsModal() {
             historyRequestId++;
             agentRequestId++;
             closeConversation();
+            aiExplanationPanel?.setTicket(null);
             showTicketReadOnlyMode();
         }
     );
@@ -1316,6 +1336,16 @@ function populateTicketDetails(ticket) {
         }
 
     });
+
+    // The explanation is staff-only, like the suggestion it explains.
+    const showExplanation = Boolean(
+        showAi && isStaff(currentUser) && aiExplanationPanel
+    );
+
+    getModalElement("detailAiExplanationGroup")
+        ?.classList.toggle("d-none", !showExplanation);
+
+    aiExplanationPanel?.setTicket(showExplanation ? ticket : null);
 
     const details = {
 

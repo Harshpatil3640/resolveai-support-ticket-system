@@ -206,6 +206,107 @@ class AISuggestion(BaseModel):
     message: str
 
 
+AIExplanationStatus = Literal["available", "unavailable"]
+
+AIExplanationReason = Literal[
+    "model_unavailable",
+    "no_prediction",
+    "prediction_mismatch",
+    "invalid_input",
+    "unsupported_model",
+    "explanation_failed",
+]
+
+
+class AIExplanationCandidate(BaseModel):
+    """A category and its uncalibrated model score."""
+
+    category: str = Field(max_length=50)
+
+    score: float
+
+
+class AIExplanationTerm(BaseModel):
+    """A term of the ticket text and its signed contribution.
+
+    Positive: toward the top candidate; negative: toward the compared
+    category. ``term`` is the lower-cased token as the model sees it
+    (punctuation kept); a term too long to display is shortened and ends
+    with an ellipsis (U+2026).
+    """
+
+    term: str = Field(max_length=50)
+
+    contribution: float
+
+    occurrences: int = Field(ge=1)
+
+
+class AIExplanationRead(BaseModel):
+    """Why the model ranked its top category above the runner-up (staff only).
+
+    ``status`` is ``available`` only when the ticket's stored prediction
+    is reproduced exactly from its current text by the current model;
+    otherwise ``reason`` says why there is no explanation and every
+    explanation field is null or empty.
+
+    For an available explanation, exactly::
+
+        margin = feature_evidence_total + baseline_term
+        feature_evidence_total = supporting_total + opposing_total
+
+    in log-odds units (``exp(margin)`` is the ratio of the two scores).
+    At most five terms are listed per side; the totals and counts cover
+    every term. The explanation describes the model's ranking within this
+    text. It is not a causal or counterfactual statement, and the scores
+    are uncalibrated.
+    """
+
+    status: AIExplanationStatus
+
+    reason: AIExplanationReason | None
+
+    message: str
+
+    model_version: str | None
+
+    suggestion_status: AISuggestionStatus
+
+    min_confidence: float
+
+    calibrated: bool
+
+    method: str
+
+    top_candidate: AIExplanationCandidate | None = None
+
+    compared_with: AIExplanationCandidate | None = None
+
+    margin: float | None = None
+
+    feature_evidence_total: float | None = None
+
+    baseline_term: float | None = None
+
+    lead_mainly_from: Literal["ticket_terms", "model_baseline"] | None = None
+
+    no_recognised_terms: bool | None = None
+
+    supporting_terms: list[AIExplanationTerm] = Field(default_factory=list, max_length=5)
+
+    opposing_terms: list[AIExplanationTerm] = Field(default_factory=list, max_length=5)
+
+    supporting_total: float | None = None
+
+    opposing_total: float | None = None
+
+    supporting_term_count: int | None = None
+
+    opposing_term_count: int | None = None
+
+    input_truncated: bool | None = None
+
+
 class AssigneeSummary(BaseModel):
     """The assigned agent as staff see it: ID and display name only."""
 

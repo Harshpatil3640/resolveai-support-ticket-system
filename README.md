@@ -68,6 +68,9 @@ See [Ticket Assignment and Agent Workflow](#ticket-assignment-and-agent-workflow
 - Graceful fallback: tickets are created normally when the model is
   unavailable.
 - Human agents can correct the final ticket category without overwriting the original AI prediction.
+- "Why this suggestion?" (staff only): an exact, model-derived explanation
+  of each prediction — the terms in the ticket that moved the model toward
+  its top category or toward the runner-up, and the model's baseline.
 
 ### Machine Learning
 - Dataset inspection and quality analysis.
@@ -157,7 +160,8 @@ resolveai-support-ticket-system/
 │   │
 │   └── ml/
 │       ├── __init__.py
-│       └── predictor.py         # verified model loading, prediction, suggestions
+│       ├── predictor.py         # verified model loading, prediction, suggestions
+│       └── explainer.py         # exact explanations of predictions (staff only)
 │
 ├── alembic/
 │   ├── env.py
@@ -180,6 +184,7 @@ resolveai-support-ticket-system/
 │       ├── app.js                 # sign-in
 │       ├── dashboard.js
 │       ├── tickets.js
+│       ├── ai_explanation.js      # "Why this suggestion?" panel (staff)
 │       └── analytics.js
 │
 ├── ml/
@@ -522,6 +527,84 @@ None of the prediction fields can be sent or edited by clients (`422`). An
 agent can change the final category without modifying the original
 prediction.
 
+### Explaining a prediction (staff only)
+
+In the ticket details, staff can open **"Why this suggestion?"** under the
+AI suggestion. It is loaded only when opened (at most once per ticket
+version while the details stay open) from
+`GET /api/tickets/{ticket_id}/ai-explanation` (administrators and agents;
+customers `403`, signed-out `401`, unknown ticket `404`). It is calculated
+on demand from the ticket's current text and the already-verified model;
+nothing is stored, no migration is needed, and the ticket, its prediction
+and its final category are never changed.
+
+**What it shows.** The model scores every category with
+`z = x · W + b` (TF-IDF features `x`, one coefficient row and one intercept
+per category) and its score is the softmax of `z`. The explanation compares
+the top category *k* with the **runner-up** *j* (the second-highest score)
+and splits the difference exactly:
+
+```text
+margin = z_k − z_j = Σ_f x_f · (W[k,f] − W[j,f])  +  (b_k − b_j)
+                   = feature evidence             +  model baseline
+exp(margin) = score_k / score_j
+```
+
+- **Terms in this ticket.** The model reads character 3–5-grams inside
+  whitespace-separated tokens, so every n-gram belongs to a token of the
+  ticket. Each token's contribution is the sum of its n-grams'
+  contributions (an n-gram shared by several tokens is split by occurrence
+  count), so the terms add up exactly to the feature evidence. Terms are
+  the lower-cased tokens as the model saw them, punctuation included
+  (`order.`); they are not phrases or concepts, and raw n-grams are never
+  shown. Up to five terms are listed on each side ("Supporting REFUND",
+  "Favouring ORDER"), with totals and counts that cover every term.
+- **Model baseline.** `b_k − b_j`: the part of the margin that comes from
+  the model's intercepts, not from the text. When it is larger than the
+  term evidence the panel says that most of the lead comes from the
+  baseline. A ticket with no recognised n-gram is explained by the
+  baseline alone ("No recognised model terms were found in this ticket.").
+- **Low confidence.** A prediction below `AI_CATEGORY_MIN_CONFIDENCE` is
+  explained too ("No confident AI suggestion. Top candidate: …"), with the
+  score and the threshold.
+- **Long tickets.** The model reads only the first 2,000 characters, so the
+  explanation does too and says so; the last token can be cut.
+
+**What it is not.** It describes how the model ranked two categories for
+this text. It is not causal and not counterfactual: the features are
+L2-normalised, so a term's contribution is not what would change if the
+term were removed. The scores are uncalibrated and the explanation does
+not say whether the prediction is correct. The model never knows that a
+ticket is "out of scope"; the panel never claims it does.
+
+**Stale predictions.** The stored prediction is recomputed from the
+current text before anything is explained. If the stored model version is
+missing (tickets from before Phase 13B) or differs, or the category or score
+(beyond 1e-9) differs — for example after staff edited the title or
+description — the response is `unavailable` with reason
+`prediction_mismatch` and no contributions: a fresh explanation is never
+presented as the reason for an older prediction.
+
+| `status` / `reason` | Meaning |
+|---|---|
+| `available` | The stored prediction was reproduced and explained (also below the threshold) |
+| `unavailable` / `no_prediction` | No prediction was stored for the ticket |
+| `unavailable` / `model_unavailable` | The model is not loaded (missing, checksum mismatch, …) |
+| `unavailable` / `prediction_mismatch` | The stored prediction is not what the current text and model give |
+| `unavailable` / `invalid_input` | The stored text cannot be used as model input |
+| `unavailable` / `unsupported_model` | The loaded model is not the structure the explainer supports |
+| `unavailable` / `explanation_failed` | A reconciliation check or the calculation failed |
+
+The explainer (`app/ml/explainer.py`) accepts only a `TfidfVectorizer`
+(`char_wb`) followed by a multinomial `LogisticRegression` whose shapes,
+labels and softmax behaviour it verifies, and every explanation is checked
+against the model's own `decision_function` and `predict_proba` before it is
+returned. A future model of a different kind is reported as
+`unsupported_model` instead of being explained with the wrong formula.
+Responses stay under 2 KB, terms are rendered as plain text only, and
+neither ticket text nor terms are logged; no coefficient, vocabulary or
+other model internal is ever returned.
+
 ### Benchmark limitations, feedback and retraining
 
 The benchmark figures above and on the analytics page are **Bitext
@@ -572,6 +655,7 @@ attempts failed.
 | POST | `/api/tickets/{ticket_id}/claim` | agent | Claim an unassigned ticket |
 | PATCH | `/api/tickets/{ticket_id}/status` | admin, assigned agent | Change the status |
 | GET | `/api/tickets/{ticket_id}/history` | admin, agent | Ticket activity history |
+| GET | `/api/tickets/{ticket_id}/ai-explanation` | admin, agent | Why the model ranked its prediction above the runner-up |
 
 Ticket listing supports pagination (`skip`, `limit` up to 100), status,
 priority, category and text-search filters, and, for staff, the
@@ -720,6 +804,7 @@ The workflow rules live in `app/services/ticket_workflow.py`; the design
 | Edit a ticket or change its status | Any ticket | Tickets assigned to them | No |
 | Delete a ticket | Yes | No | No |
 | Read ticket history | Yes | Yes | No |
+| Read AI explanations | Yes | Yes | No |
 
 Only **active** users with the role `agent` can be assigned tickets.
 Administrators manage tickets but are never assignees.

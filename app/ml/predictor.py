@@ -55,6 +55,13 @@ from typing import Any
 
 import joblib
 
+from app.ml.explainer import (
+    ExplanationReason,
+    TextExplanation,
+    explain_text,
+    is_explainable,
+)
+
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +136,26 @@ class CategoryPrediction:
     category: str
     score: float
     model_version: str
+
+
+# A recomputed score may differ from the stored one by at most this much
+# for the stored prediction to still be the model's prediction.
+PREDICTION_MATCH_TOLERANCE = 1e-9
+
+
+@dataclass(frozen=True)
+class ExplanationOutcome:
+    """The explanation of a stored prediction, or why there is none.
+
+    ``explanation`` is set exactly when ``reason`` is None.
+    ``input_truncated`` says the model input was the first
+    ``MAX_INFERENCE_CHARACTERS`` characters of the ticket text.
+    """
+
+    reason: ExplanationReason | None
+    explanation: TextExplanation | None = None
+    model_version: str | None = None
+    input_truncated: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -206,6 +233,14 @@ def sha256_hex(data: bytes) -> str:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class InferenceInput:
+    """The model input for a ticket and whether it was shortened."""
+
+    text: str
+    truncated: bool
+
+
 def build_inference_text(title: object, description: object) -> str:
     """The model input for a ticket: title and description, normalised.
 
@@ -217,6 +252,12 @@ def build_inference_text(title: object, description: object) -> str:
         ValueError: a value is not text, contains NUL, or nothing is left
             after normalisation. The message never repeats the text.
     """
+
+    return build_inference_input(title, description).text
+
+
+def build_inference_input(title: object, description: object) -> InferenceInput:
+    """``build_inference_text`` plus whether the text was cut to the limit."""
 
     parts = []
 
@@ -238,7 +279,10 @@ def build_inference_text(title: object, description: object) -> str:
     if not text:
         raise ValueError("Ticket text cannot be empty.")
 
-    return text[:MAX_INFERENCE_CHARACTERS].rstrip()
+    return InferenceInput(
+        text=text[:MAX_INFERENCE_CHARACTERS].rstrip(),
+        truncated=len(text) > MAX_INFERENCE_CHARACTERS,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -288,6 +332,9 @@ class CategoryModel:
         self._model: Any = None
         self._manifest: ModelManifest | None = None
         self._reason: UnavailableReason | None = UnavailableReason.NOT_LOADED
+        # Whether the verified model has the structure the explainer
+        # supports (decided once, at load; never blocks predictions).
+        self._explainable = False
 
     # -- loading -----------------------------------------------------------
 
@@ -305,6 +352,7 @@ class CategoryModel:
             if not self._attempted:
                 try:
                     self._manifest, self._model = self._load_verified()
+                    self._explainable = is_explainable(self._model, self._manifest.labels)
                     self._reason = None
                     logger.info(
                         "AI category model loaded (version %s).",
@@ -407,6 +455,82 @@ class CategoryModel:
             category=category,
             score=score,
             model_version=self._manifest.model_version,
+        )
+
+    def explain(
+        self,
+        *,
+        title: object,
+        description: object,
+        predicted_category: str | None,
+        prediction_score: float | None,
+        prediction_model_version: str | None,
+    ) -> ExplanationOutcome:
+        """Explain a ticket's *stored* prediction, or say why not.
+
+        The prediction is recomputed from the ticket's current text with
+        the verified model, exactly as at ticket creation. It is explained
+        only if it is still the stored prediction (same model version,
+        category, and score within ``PREDICTION_MATCH_TOLERANCE``);
+        otherwise ``prediction_mismatch`` (the text was edited, or the
+        prediction came from another or an unrecorded model version), and
+        no contribution is returned. Nothing is written anywhere.
+
+        Never raises. Nothing about the text is logged.
+        """
+
+        if not predicted_category:
+            return ExplanationOutcome(ExplanationReason.NO_PREDICTION)
+
+        if not self.load().available or self._manifest is None:
+            return ExplanationOutcome(ExplanationReason.MODEL_UNAVAILABLE)
+
+        version = self._manifest.model_version
+
+        if not self._explainable:
+            return ExplanationOutcome(ExplanationReason.UNSUPPORTED_MODEL, model_version=version)
+
+        if (
+            prediction_model_version is None
+            or prediction_model_version != version
+            or prediction_score is None
+            or not math.isfinite(prediction_score)
+        ):
+            return ExplanationOutcome(ExplanationReason.PREDICTION_MISMATCH, model_version=version)
+
+        try:
+            model_input = build_inference_input(title, description)
+        except ValueError:
+            return ExplanationOutcome(ExplanationReason.INVALID_INPUT, model_version=version)
+
+        try:
+            category, score = _top_prediction(self._model, model_input.text)
+        except Exception as error:
+            logger.warning("AI category explanation failed (%s).", type(error).__name__)
+            return ExplanationOutcome(ExplanationReason.EXPLANATION_FAILED, model_version=version)
+
+        if (
+            category != predicted_category
+            or abs(score - prediction_score) > PREDICTION_MATCH_TOLERANCE
+        ):
+            return ExplanationOutcome(ExplanationReason.PREDICTION_MISMATCH, model_version=version)
+
+        try:
+            explanation = explain_text(self._model, model_input.text)
+        except Exception as error:
+            logger.warning("AI category explanation failed (%s).", type(error).__name__)
+            return ExplanationOutcome(ExplanationReason.EXPLANATION_FAILED, model_version=version)
+
+        # The explanation must be of this very prediction.
+        if explanation.top_category != category or explanation.top_score != score:
+            logger.warning("AI category explanation failed (inconsistent).")
+            return ExplanationOutcome(ExplanationReason.EXPLANATION_FAILED, model_version=version)
+
+        return ExplanationOutcome(
+            reason=None,
+            explanation=explanation,
+            model_version=version,
+            input_truncated=model_input.truncated,
         )
 
 
