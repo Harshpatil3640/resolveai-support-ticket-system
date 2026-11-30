@@ -1,6 +1,8 @@
 
+import logging
 import secrets
 from collections.abc import Callable, Generator
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -18,6 +20,14 @@ from app.core.security import hash_password
 from app.db.base import Base
 from app.db.database import get_db
 from app.main import app
+from app.ml.predictor import (
+    MANIFEST_PATH,
+    MODEL_PATH,
+    CategoryModel,
+    CategoryPrediction,
+    ModelStatus,
+    UnavailableReason,
+)
 from app.models import User
 
 
@@ -38,6 +48,103 @@ def reset_login_rate_limiter() -> Generator[None, None, None]:
     yield
 
     app.state.login_rate_limiter.reset()
+
+
+def unavailable_category_model(directory: Path) -> CategoryModel:
+    """A category model whose files do not exist, already loaded (quietly).
+
+    Loading it fails with ``manifest_missing``; the warning is suppressed
+    here so tests that inspect logs are unaffected.
+    """
+
+    model = CategoryModel(
+        model_path=directory / MODEL_PATH.name,
+        manifest_path=directory / MANIFEST_PATH.name,
+    )
+    predictor_logger = logging.getLogger("app.ml.predictor")
+    previous_level = predictor_logger.level
+    predictor_logger.setLevel(logging.ERROR)
+
+    try:
+        model.load()
+    finally:
+        predictor_logger.setLevel(previous_level)
+
+    return model
+
+
+@pytest.fixture(autouse=True)
+def no_category_model(
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Generator[CategoryModel, None, None]:
+    """Make the AI category model unavailable unless a test installs one.
+
+    Tests never depend on the local (git-ignored) production artifact,
+    which CI does not have: the shared app, and any app built with
+    ``create_app()``, get a model that is unavailable. Tests that need
+    predictions install a tiny model or a fake on ``app.state``.
+    """
+
+    missing = tmp_path_factory.getbasetemp() / "no-category-model"
+    model = unavailable_category_model(missing)
+    original = app.state.category_model
+
+    monkeypatch.setattr("app.main.CategoryModel", lambda: model)
+    app.state.category_model = model
+
+    yield model
+
+    app.state.category_model = original
+
+
+class FakeCategoryModel:
+    """Stands in for ``CategoryModel`` in API tests (no scikit-learn).
+
+    Returns a fixed prediction (or None, as an unavailable model does) and
+    records what it was asked to classify.
+    """
+
+    def __init__(self, prediction: CategoryPrediction | None) -> None:
+        self.prediction = prediction
+        self.calls: list[dict[str, object]] = []
+
+    def load(self) -> ModelStatus:
+        if self.prediction is None:
+            return ModelStatus(False, None, (), UnavailableReason.ARTIFACT_MISSING)
+
+        return ModelStatus(True, self.prediction.model_version, ("PAYMENT",), None)
+
+    def predict(self, *, title: object, description: object) -> CategoryPrediction | None:
+        self.calls.append({"title": title, "description": description})
+        return self.prediction
+
+
+@pytest.fixture
+def fake_category_model() -> Callable[..., FakeCategoryModel]:
+    """Factory installing a ``FakeCategoryModel`` on the shared app.
+
+    ``fake_category_model("PAYMENT", 0.95)`` predicts PAYMENT with score
+    0.95; ``fake_category_model(None)`` behaves as an unavailable model.
+    The autouse ``no_category_model`` fixture restores the app afterwards.
+    """
+
+    def _install(
+        category: str | None = "PAYMENT",
+        score: float = 0.95,
+        model_version: str = "test-model-1",
+    ) -> FakeCategoryModel:
+        prediction = (
+            None
+            if category is None
+            else CategoryPrediction(category, score, model_version)
+        )
+        fake = FakeCategoryModel(prediction)
+        app.state.category_model = fake
+
+        return fake
+
+    return _install
 
 
 @pytest.fixture

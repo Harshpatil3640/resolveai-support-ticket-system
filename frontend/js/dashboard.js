@@ -124,7 +124,7 @@ const CREATE_FORM_COPY = Object.freeze({
         titleLabel: "Ticket Title *",
         titlePlaceholder: "Briefly describe the issue",
         descriptionPlaceholder: "Describe the customer's issue in detail",
-        help: "AI will automatically suggest a category after ticket submission.",
+        help: "AI suggests a category after submission when it is confident; staff confirm the final category.",
         submit: "Create Ticket",
         submitting: "Creating Ticket..."
     }),
@@ -654,10 +654,13 @@ function createCategoryBadge(ticket) {
 
     }
 
-    if (ticket.predicted_category) {
+    // Only a confident suggestion is shown; a low score is not a category.
+    const suggestion = ticket.ai_suggestion;
+
+    if (suggestion && suggestion.status === "suggested") {
 
         return createBadge(
-            `AI: ${ticket.predicted_category}`,
+            `AI: ${suggestion.category}`,
             "bg-info-subtle text-info-emphasis"
         );
 

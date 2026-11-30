@@ -51,6 +51,14 @@ class ConfusionMatrix(BaseModel):
 
 
 class ModelPerformance(BaseModel):
+    """Benchmark results of the category model (Bitext test split only).
+
+    ``disclaimer`` must be shown with the figures: they are not real-world
+    ResolveAI accuracy.
+    """
+
+    benchmark_dataset: str
+    disclaimer: str
     model: str
     training_records: int = Field(ge=0)
     test_records: int = Field(ge=0)
@@ -59,6 +67,21 @@ class ModelPerformance(BaseModel):
     weighted_f1: float = Field(ge=0, le=1)
     category_metrics: list[CategoryMetrics]
     confusion_matrix: ConfusionMatrix
+
+
+class ModelStatus(BaseModel):
+    """Whether the AI category model is loaded (staff only).
+
+    No file path, checksum, stack trace or ticket information: the
+    unavailable reason is a fixed code such as ``artifact_missing``.
+    """
+
+    available: bool
+    model_version: str | None
+    labels: list[str]
+    unavailable_reason: str | None
+    min_confidence: float = Field(ge=0, le=1)
+    calibrated: bool
 
 
 class OperationsAnalytics(BaseModel):

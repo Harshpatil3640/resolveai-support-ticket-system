@@ -1,0 +1,552 @@
+{
+  "model_version": "bitext-char-lr-2026.11.16",
+  "score": "highest uncalibrated LogisticRegression class probability",
+  "selection_rule": "Among thresholds keeping at least 99% of Bitext validation predictions (selection model trained on the training split only), the one abstaining on the most out-of-scope probes; ties go to the lowest threshold. Rule chosen after reviewing the curves.",
+  "selected_threshold": 0.7,
+  "data": {
+    "bitext_validation_records": 3942,
+    "bitext_test_records": 4927,
+    "out_of_scope_probes": 30,
+    "in_scope_probes": 20,
+    "probe_note": "Probes are hand-written by the developer for this analysis, not real tickets; too few to estimate accuracy."
+  },
+  "score_summary": {
+    "bitext_validation": {
+      "min": 0.2547,
+      "median": 0.9769,
+      "max": 0.9994
+    },
+    "bitext_test": {
+      "min": 0.2392,
+      "median": 0.9819,
+      "max": 0.9999
+    },
+    "out_of_scope_probes": {
+      "min": 0.2057,
+      "median": 0.3253,
+      "max": 0.9332
+    },
+    "in_scope_probes": {
+      "min": 0.2655,
+      "median": 0.881,
+      "max": 0.9994
+    }
+  },
+  "thresholds": [
+    {
+      "threshold": 0.0,
+      "bitext_validation": {
+        "coverage": 1.0,
+        "suggested": 3942,
+        "accuracy_when_suggested": 0.9995,
+        "wrong_suggestions": 2
+      },
+      "bitext_test": {
+        "coverage": 1.0,
+        "suggested": 4927,
+        "accuracy_when_suggested": 0.9992,
+        "wrong_suggestions": 4
+      },
+      "out_of_scope_probes_abstained": 0.0,
+      "in_scope_probes": {
+        "coverage": 1.0,
+        "suggested": 20,
+        "accuracy_when_suggested": 0.95,
+        "wrong_suggestions": 1
+      }
+    },
+    {
+      "threshold": 0.05,
+      "bitext_validation": {
+        "coverage": 1.0,
+        "suggested": 3942,
+        "accuracy_when_suggested": 0.9995,
+        "wrong_suggestions": 2
+      },
+      "bitext_test": {
+        "coverage": 1.0,
+        "suggested": 4927,
+        "accuracy_when_suggested": 0.9992,
+        "wrong_suggestions": 4
+      },
+      "out_of_scope_probes_abstained": 0.0,
+      "in_scope_probes": {
+        "coverage": 1.0,
+        "suggested": 20,
+        "accuracy_when_suggested": 0.95,
+        "wrong_suggestions": 1
+      }
+    },
+    {
+      "threshold": 0.1,
+      "bitext_validation": {
+        "coverage": 1.0,
+        "suggested": 3942,
+        "accuracy_when_suggested": 0.9995,
+        "wrong_suggestions": 2
+      },
+      "bitext_test": {
+        "coverage": 1.0,
+        "suggested": 4927,
+        "accuracy_when_suggested": 0.9992,
+        "wrong_suggestions": 4
+      },
+      "out_of_scope_probes_abstained": 0.0,
+      "in_scope_probes": {
+        "coverage": 1.0,
+        "suggested": 20,
+        "accuracy_when_suggested": 0.95,
+        "wrong_suggestions": 1
+      }
+    },
+    {
+      "threshold": 0.15,
+      "bitext_validation": {
+        "coverage": 1.0,
+        "suggested": 3942,
+        "accuracy_when_suggested": 0.9995,
+        "wrong_suggestions": 2
+      },
+      "bitext_test": {
+        "coverage": 1.0,
+        "suggested": 4927,
+        "accuracy_when_suggested": 0.9992,
+        "wrong_suggestions": 4
+      },
+      "out_of_scope_probes_abstained": 0.0,
+      "in_scope_probes": {
+        "coverage": 1.0,
+        "suggested": 20,
+        "accuracy_when_suggested": 0.95,
+        "wrong_suggestions": 1
+      }
+    },
+    {
+      "threshold": 0.2,
+      "bitext_validation": {
+        "coverage": 1.0,
+        "suggested": 3942,
+        "accuracy_when_suggested": 0.9995,
+        "wrong_suggestions": 2
+      },
+      "bitext_test": {
+        "coverage": 1.0,
+        "suggested": 4927,
+        "accuracy_when_suggested": 0.9992,
+        "wrong_suggestions": 4
+      },
+      "out_of_scope_probes_abstained": 0.0,
+      "in_scope_probes": {
+        "coverage": 1.0,
+        "suggested": 20,
+        "accuracy_when_suggested": 0.95,
+        "wrong_suggestions": 1
+      }
+    },
+    {
+      "threshold": 0.25,
+      "bitext_validation": {
+        "coverage": 1.0,
+        "suggested": 3942,
+        "accuracy_when_suggested": 0.9995,
+        "wrong_suggestions": 2
+      },
+      "bitext_test": {
+        "coverage": 0.9998,
+        "suggested": 4926,
+        "accuracy_when_suggested": 0.9994,
+        "wrong_suggestions": 3
+      },
+      "out_of_scope_probes_abstained": 0.2,
+      "in_scope_probes": {
+        "coverage": 1.0,
+        "suggested": 20,
+        "accuracy_when_suggested": 0.95,
+        "wrong_suggestions": 1
+      }
+    },
+    {
+      "threshold": 0.3,
+      "bitext_validation": {
+        "coverage": 0.9997,
+        "suggested": 3941,
+        "accuracy_when_suggested": 0.9995,
+        "wrong_suggestions": 2
+      },
+      "bitext_test": {
+        "coverage": 0.9998,
+        "suggested": 4926,
+        "accuracy_when_suggested": 0.9994,
+        "wrong_suggestions": 3
+      },
+      "out_of_scope_probes_abstained": 0.3333,
+      "in_scope_probes": {
+        "coverage": 0.95,
+        "suggested": 19,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      }
+    },
+    {
+      "threshold": 0.35,
+      "bitext_validation": {
+        "coverage": 0.9992,
+        "suggested": 3939,
+        "accuracy_when_suggested": 0.9997,
+        "wrong_suggestions": 1
+      },
+      "bitext_test": {
+        "coverage": 0.9998,
+        "suggested": 4926,
+        "accuracy_when_suggested": 0.9994,
+        "wrong_suggestions": 3
+      },
+      "out_of_scope_probes_abstained": 0.5667,
+      "in_scope_probes": {
+        "coverage": 0.95,
+        "suggested": 19,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      }
+    },
+    {
+      "threshold": 0.4,
+      "bitext_validation": {
+        "coverage": 0.9987,
+        "suggested": 3937,
+        "accuracy_when_suggested": 0.9997,
+        "wrong_suggestions": 1
+      },
+      "bitext_test": {
+        "coverage": 0.9998,
+        "suggested": 4926,
+        "accuracy_when_suggested": 0.9994,
+        "wrong_suggestions": 3
+      },
+      "out_of_scope_probes_abstained": 0.7333,
+      "in_scope_probes": {
+        "coverage": 0.95,
+        "suggested": 19,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      }
+    },
+    {
+      "threshold": 0.45,
+      "bitext_validation": {
+        "coverage": 0.9985,
+        "suggested": 3936,
+        "accuracy_when_suggested": 0.9997,
+        "wrong_suggestions": 1
+      },
+      "bitext_test": {
+        "coverage": 0.9992,
+        "suggested": 4923,
+        "accuracy_when_suggested": 0.9996,
+        "wrong_suggestions": 2
+      },
+      "out_of_scope_probes_abstained": 0.8,
+      "in_scope_probes": {
+        "coverage": 0.9,
+        "suggested": 18,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      }
+    },
+    {
+      "threshold": 0.5,
+      "bitext_validation": {
+        "coverage": 0.9977,
+        "suggested": 3933,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      },
+      "bitext_test": {
+        "coverage": 0.9984,
+        "suggested": 4919,
+        "accuracy_when_suggested": 0.9998,
+        "wrong_suggestions": 1
+      },
+      "out_of_scope_probes_abstained": 0.8667,
+      "in_scope_probes": {
+        "coverage": 0.9,
+        "suggested": 18,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      }
+    },
+    {
+      "threshold": 0.55,
+      "bitext_validation": {
+        "coverage": 0.9975,
+        "suggested": 3932,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      },
+      "bitext_test": {
+        "coverage": 0.9976,
+        "suggested": 4915,
+        "accuracy_when_suggested": 0.9998,
+        "wrong_suggestions": 1
+      },
+      "out_of_scope_probes_abstained": 0.9,
+      "in_scope_probes": {
+        "coverage": 0.9,
+        "suggested": 18,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      }
+    },
+    {
+      "threshold": 0.6,
+      "bitext_validation": {
+        "coverage": 0.9959,
+        "suggested": 3926,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      },
+      "bitext_test": {
+        "coverage": 0.9961,
+        "suggested": 4908,
+        "accuracy_when_suggested": 0.9998,
+        "wrong_suggestions": 1
+      },
+      "out_of_scope_probes_abstained": 0.9333,
+      "in_scope_probes": {
+        "coverage": 0.9,
+        "suggested": 18,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      }
+    },
+    {
+      "threshold": 0.65,
+      "bitext_validation": {
+        "coverage": 0.9944,
+        "suggested": 3920,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      },
+      "bitext_test": {
+        "coverage": 0.9945,
+        "suggested": 4900,
+        "accuracy_when_suggested": 0.9998,
+        "wrong_suggestions": 1
+      },
+      "out_of_scope_probes_abstained": 0.9333,
+      "in_scope_probes": {
+        "coverage": 0.75,
+        "suggested": 15,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      }
+    },
+    {
+      "threshold": 0.7,
+      "bitext_validation": {
+        "coverage": 0.9929,
+        "suggested": 3914,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      },
+      "bitext_test": {
+        "coverage": 0.9929,
+        "suggested": 4892,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      },
+      "out_of_scope_probes_abstained": 0.9667,
+      "in_scope_probes": {
+        "coverage": 0.7,
+        "suggested": 14,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      }
+    },
+    {
+      "threshold": 0.75,
+      "bitext_validation": {
+        "coverage": 0.9891,
+        "suggested": 3899,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      },
+      "bitext_test": {
+        "coverage": 0.9903,
+        "suggested": 4879,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      },
+      "out_of_scope_probes_abstained": 0.9667,
+      "in_scope_probes": {
+        "coverage": 0.65,
+        "suggested": 13,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      }
+    },
+    {
+      "threshold": 0.8,
+      "bitext_validation": {
+        "coverage": 0.981,
+        "suggested": 3867,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      },
+      "bitext_test": {
+        "coverage": 0.9832,
+        "suggested": 4844,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      },
+      "out_of_scope_probes_abstained": 0.9667,
+      "in_scope_probes": {
+        "coverage": 0.6,
+        "suggested": 12,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      }
+    },
+    {
+      "threshold": 0.85,
+      "bitext_validation": {
+        "coverage": 0.9635,
+        "suggested": 3798,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      },
+      "bitext_test": {
+        "coverage": 0.9724,
+        "suggested": 4791,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      },
+      "out_of_scope_probes_abstained": 0.9667,
+      "in_scope_probes": {
+        "coverage": 0.55,
+        "suggested": 11,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      }
+    },
+    {
+      "threshold": 0.9,
+      "bitext_validation": {
+        "coverage": 0.9234,
+        "suggested": 3640,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      },
+      "bitext_test": {
+        "coverage": 0.9436,
+        "suggested": 4649,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      },
+      "out_of_scope_probes_abstained": 0.9667,
+      "in_scope_probes": {
+        "coverage": 0.45,
+        "suggested": 9,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      }
+    },
+    {
+      "threshold": 0.95,
+      "bitext_validation": {
+        "coverage": 0.775,
+        "suggested": 3055,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      },
+      "bitext_test": {
+        "coverage": 0.8417,
+        "suggested": 4147,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      },
+      "out_of_scope_probes_abstained": 1.0,
+      "in_scope_probes": {
+        "coverage": 0.4,
+        "suggested": 8,
+        "accuracy_when_suggested": 1.0,
+        "wrong_suggestions": 0
+      }
+    }
+  ],
+  "calibration_bitext_test": {
+    "expected_calibration_error": 0.0314,
+    "multiclass_brier_score": 0.0046,
+    "reliability": [
+      {
+        "score_range": [
+          0.2,
+          0.3
+        ],
+        "count": 1,
+        "mean_score": 0.2392,
+        "accuracy": 0.0
+      },
+      {
+        "score_range": [
+          0.4,
+          0.5
+        ],
+        "count": 7,
+        "mean_score": 0.4578,
+        "accuracy": 0.7143
+      },
+      {
+        "score_range": [
+          0.5,
+          0.6
+        ],
+        "count": 11,
+        "mean_score": 0.5618,
+        "accuracy": 1.0
+      },
+      {
+        "score_range": [
+          0.6,
+          0.7
+        ],
+        "count": 16,
+        "mean_score": 0.6556,
+        "accuracy": 0.9375
+      },
+      {
+        "score_range": [
+          0.7,
+          0.8
+        ],
+        "count": 48,
+        "mean_score": 0.7621,
+        "accuracy": 1.0
+      },
+      {
+        "score_range": [
+          0.8,
+          0.9
+        ],
+        "count": 195,
+        "mean_score": 0.8666,
+        "accuracy": 1.0
+      },
+      {
+        "score_range": [
+          0.9,
+          1.0
+        ],
+        "count": 4649,
+        "mean_score": 0.9772,
+        "accuracy": 1.0
+      }
+    ],
+    "note": "Measured on the synthetic Bitext test split only. Scores below observed accuracy mean the model is under-confident there; it says nothing about real ResolveAI tickets."
+  },
+  "limitations": [
+    "Bitext texts are synthetic, templated e-commerce utterances; real ResolveAI tickets differ in length, wording and topic.",
+    "No threshold guarantees a correct suggestion on real tickets.",
+    "Real-world accuracy can only be measured from staff-confirmed categories, which do not yet exist in sufficient number."
+  ]
+}

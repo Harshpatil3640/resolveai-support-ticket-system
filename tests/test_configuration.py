@@ -43,7 +43,7 @@ from app.db.migrations import ALEMBIC_INI
 from app.main import API_DOCS_URL, API_OPENAPI_URL, API_REDOC_URL, create_app
 
 
-HEAD_REVISION = "0005"
+HEAD_REVISION = "0006"
 
 # Test-only values; neither is a real secret.
 VALID_SECRET = "test-only-secret-key-" + "x" * 32
@@ -599,6 +599,66 @@ def test_env_example_documents_every_phase_12_setting() -> None:
         "PASSWORD_HASH_MAX_CONCURRENCY=4",
     ):
         assert line in example.splitlines()
+
+
+def test_ai_category_min_confidence_defaults_to_the_analysed_value() -> None:
+    assert load_settings(_environ()).ai_category_min_confidence == 0.70
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        ("0", 0.0),
+        ("1", 1.0),
+        ("0.85", 0.85),
+        (" .5 ", 0.5),
+        ("1.0", 1.0),
+        ("", 0.70),
+        ("   ", 0.70),
+    ],
+)
+def test_ai_category_min_confidence_accepts_zero_to_one(
+    configured: str,
+    expected: float,
+) -> None:
+    loaded = load_settings(_environ(AI_CATEGORY_MIN_CONFIDENCE=configured))
+
+    assert loaded.ai_category_min_confidence == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("configured", "message"),
+    [
+        ("1.01", "AI_CATEGORY_MIN_CONFIDENCE must be from 0 to 1."),
+        ("2", "AI_CATEGORY_MIN_CONFIDENCE must be from 0 to 1."),
+        ("-0.1", None),
+        ("nan", None),
+        ("inf", None),
+        ("1e-1", None),
+        ("0,7", None),
+        ("seventy", None),
+        ("70%", None),
+    ],
+)
+def test_invalid_ai_category_min_confidence_is_rejected(
+    configured: str,
+    message: str | None,
+) -> None:
+    expected = message or (
+        "AI_CATEGORY_MIN_CONFIDENCE must be a decimal number from 0 to 1 "
+        "(for example 0.7)."
+    )
+
+    # A fixed message: the configured value is never repeated.
+    assert _error_message(_environ(AI_CATEGORY_MIN_CONFIDENCE=configured)) == expected
+
+
+def test_env_example_documents_the_ai_threshold() -> None:
+    example = (Path(__file__).resolve().parents[1] / ".env.example").read_text(
+        encoding="utf-8"
+    )
+
+    assert "AI_CATEGORY_MIN_CONFIDENCE=0.70" in example.splitlines()
 
 
 def test_settings_are_immutable() -> None:

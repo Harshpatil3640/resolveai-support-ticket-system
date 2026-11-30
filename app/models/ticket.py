@@ -146,6 +146,15 @@ class Ticket(Base):
 
     __mapper_args__ = {"version_id_col": version}
 
+    # Version of the AI model that produced predicted_category and
+    # prediction_confidence (the manifest's model_version). NULL when no
+    # prediction was made (model unavailable) and for predictions stored
+    # before migration 0006. Set once, at creation; never editable.
+    prediction_model_version: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+    )
+
     # Many tickets belong to one user. Two foreign keys now reference
     # users, so each relationship names the column it uses.
     creator: Mapped[User] = relationship(

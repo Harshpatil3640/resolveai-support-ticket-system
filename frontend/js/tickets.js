@@ -703,16 +703,16 @@ function getTicketDetailsModal() {
                                 <p id="detailCategory" class="mb-0"></p>
                             </div>
 
-                            <div class="col-6">
+                            <div class="col-6" id="detailPredictionGroup">
                                 <small class="text-secondary">
-                                    AI Prediction
+                                    AI Suggestion (staff only)
                                 </small>
                                 <p id="detailPrediction" class="mb-0"></p>
                             </div>
 
-                            <div class="col-6">
+                            <div class="col-6" id="detailConfidenceGroup">
                                 <small class="text-secondary">
-                                    Model Confidence
+                                    Model Score
                                 </small>
                                 <p id="detailConfidence" class="mb-0"></p>
                             </div>
@@ -1063,9 +1063,10 @@ function getTicketDetailsModal() {
 
 
                             <div class="alert alert-info mt-3 mb-0 small">
-                                AI prediction and model confidence are
-                                preserved automatically when editing a ticket.
-                                Only the fields you change are saved.
+                                The AI suggestion is advisory and is never
+                                changed by editing. Enter the category that
+                                fits the ticket, even if it is not an AI
+                                category. Only the fields you change are saved.
                             </div>
 
                         </form>
@@ -1262,7 +1263,59 @@ function getModalElement(id) {
 // POPULATE TICKET DETAILS
 // =========================================
 
+// AI suggestions are staff-only: customer responses carry no
+// ai_suggestion, and the two AI rows are then hidden.
+function describeAiSuggestion(suggestion) {
+
+    if (!suggestion) {
+        return "";
+    }
+
+    if (suggestion.status === "suggested" && suggestion.category) {
+        return suggestion.category;
+    }
+
+    // Fixed server text, e.g. "No confident AI suggestion - manual
+    // classification required."
+    return suggestion.message;
+
+}
+
+
+function describeModelScore(suggestion) {
+
+    if (!suggestion || typeof suggestion.score !== "number") {
+        return suggestion ? "Unavailable" : "";
+    }
+
+    const parts = [
+        `${(suggestion.score * 100).toFixed(1)}%`,
+        `suggestions need ${(suggestion.min_confidence * 100).toFixed(0)}%`
+    ];
+
+    if (suggestion.model_version) {
+        parts.push(`model ${suggestion.model_version}`);
+    }
+
+    // Uncalibrated: a ranking score, not a probability of being correct.
+    return `${parts.join(" \u00b7 ")} (uncalibrated)`;
+
+}
+
+
 function populateTicketDetails(ticket) {
+
+    const showAi = Boolean(ticket.ai_suggestion);
+
+    ["detailPredictionGroup", "detailConfidenceGroup"].forEach(elementId => {
+
+        const element = getModalElement(elementId);
+
+        if (element) {
+            element.classList.toggle("d-none", !showAi);
+        }
+
+    });
 
     const details = {
 
@@ -1274,13 +1327,8 @@ function populateTicketDetails(ticket) {
         detailStatus: ticket.status,
         detailAssignee: getAssignmentLabel(ticket),
         detailCategory: ticket.category || "Not assigned",
-        detailPrediction: ticket.predicted_category || "Unavailable",
-
-        detailConfidence:
-            ticket.prediction_confidence !== null &&
-            ticket.prediction_confidence !== undefined
-                ? `${(ticket.prediction_confidence * 100).toFixed(1)}%`
-                : "Unavailable",
+        detailPrediction: describeAiSuggestion(ticket.ai_suggestion),
+        detailConfidence: describeModelScore(ticket.ai_suggestion),
 
         detailCreated: formatTicketDate(ticket.created_at)
 
@@ -3409,11 +3457,12 @@ function createTicketRow(ticket) {
     );
 
 
-    // Final category or AI prediction.
+    // Final category, else a confident AI suggestion (staff only).
+    const suggestion = ticket.ai_suggestion;
     const categoryLabel = ticket.category
         ? ticket.category
-        : ticket.predicted_category
-            ? `AI: ${ticket.predicted_category}`
+        : suggestion && suggestion.status === "suggested"
+            ? `AI: ${suggestion.category}`
             : "Unassigned";
 
     row.appendChild(

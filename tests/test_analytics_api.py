@@ -48,6 +48,7 @@ def sample_tickets(
             "priority": "High",
             "category": "ACCOUNT",
             "predicted_category": "ACCOUNT",
+            "prediction_confidence": 0.95,
             "created_at": datetime(2026, 11, 15, 10, tzinfo=timezone.utc),
         },
         {
@@ -57,6 +58,7 @@ def sample_tickets(
             "priority": "Medium",
             "category": "ORDER",
             "predicted_category": "PAYMENT",
+            "prediction_confidence": 0.70,
             "created_at": datetime(2026, 11, 15, 14, tzinfo=timezone.utc),
         },
         {
@@ -66,6 +68,8 @@ def sample_tickets(
             "priority": "High",
             "category": "DELIVERY",
             "predicted_category": "DELIVERY",
+            # Below AI_CATEGORY_MIN_CONFIDENCE (0.70): not a suggestion.
+            "prediction_confidence": 0.41,
             "created_at": datetime(2026, 11, 16, 11, tzinfo=timezone.utc),
         },
         {
@@ -75,6 +79,7 @@ def sample_tickets(
             "priority": "Low",
             "category": "REFUND",
             "predicted_category": "REFUND",
+            "prediction_confidence": 0.88,
             "created_at": datetime(2026, 11, 17, 9, tzinfo=timezone.utc),
         },
         {
@@ -84,6 +89,7 @@ def sample_tickets(
             "priority": "Medium",
             "category": None,
             "predicted_category": None,
+            "prediction_confidence": None,
             "created_at": datetime(2026, 11, 17, 15, tzinfo=timezone.utc),
         },
     ]
@@ -100,6 +106,7 @@ def sample_tickets(
             priority=data["priority"],
             category=data["category"],
             predicted_category=data["predicted_category"],
+            prediction_confidence=data["prediction_confidence"],
         )
 
         ticket.created_at = data["created_at"]
@@ -271,7 +278,11 @@ def test_operations_analytics_returns_ai_predictions(
     auth_headers: dict[str, str],
     sample_tickets: list[Ticket],
 ) -> None:
-    """Verify AI prediction distribution is independent of final categories."""
+    """Verify AI prediction distribution is independent of final categories.
+
+    Only scores at or above AI_CATEGORY_MIN_CONFIDENCE (0.70, inclusive)
+    count as suggestions; DELIVERY (0.41) is "No confident suggestion".
+    """
 
     response = client.get(
         "/api/analytics/operations",
@@ -284,7 +295,7 @@ def test_operations_analytics_returns_ai_predictions(
 
     assert data["ai_prediction_distribution"] == [
         {"category": "ACCOUNT", "count": 1},
-        {"category": "DELIVERY", "count": 1},
+        {"category": "No confident suggestion", "count": 1},
         {"category": "PAYMENT", "count": 1},
         {"category": "REFUND", "count": 1},
         {"category": "Unavailable", "count": 1},

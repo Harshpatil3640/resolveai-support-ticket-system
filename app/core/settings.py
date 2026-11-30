@@ -36,6 +36,10 @@ Variables (all optional except ``SECRET_KEY``; see ``.env.example``):
 ``PASSWORD_HASH_MAX_CONCURRENCY``   Integer 1..64. Default 4. Argon2
                                     hash/verify operations run at once
                                     (about 64 MiB of memory each).
+``AI_CATEGORY_MIN_CONFIDENCE``      Decimal 0..1. Default 0.70. Lowest model
+                                    score shown to staff as an AI category
+                                    suggestion; below it the ticket gets "no
+                                    confident AI suggestion".
 =================================== =========================================
 
 A variable that is unset, empty or only whitespace uses its default (a
@@ -49,8 +53,10 @@ up in a log or a traceback. Errors raised while parsing ``DATABASE_URL``
 are not chained, because SQLAlchemy's own messages quote the URL.
 
 ``LOG_FORMAT`` is validated now but not yet used by the application. The
-login rate-limit settings are applied by ``app.core.rate_limit`` and
-``PASSWORD_HASH_MAX_CONCURRENCY`` by ``app.core.security``.
+login rate-limit settings are applied by ``app.core.rate_limit``,
+``PASSWORD_HASH_MAX_CONCURRENCY`` by ``app.core.security`` and
+``AI_CATEGORY_MIN_CONFIDENCE`` by ``app.ml.predictor.describe_suggestion``
+(through the ticket API and analytics).
 """
 
 import re
@@ -118,11 +124,20 @@ MAX_LOGIN_RATE_LIMIT_ACCOUNT_MAX_ATTEMPTS = 10_000
 DEFAULT_PASSWORD_HASH_MAX_CONCURRENCY = 4
 MAX_PASSWORD_HASH_MAX_CONCURRENCY = 64
 
+# Chosen with ml/analyse_confidence_threshold.py (see
+# reports/confidence_threshold_analysis.json). The score is an
+# uncalibrated model probability, so this is a suggestion cut-off, not a
+# guaranteed accuracy.
+DEFAULT_AI_CATEGORY_MIN_CONFIDENCE = 0.70
+
 _TRUE_VALUES = frozenset({"true", "1", "yes", "on"})
 _FALSE_VALUES = frozenset({"false", "0", "no", "off"})
 
 # ASCII digits only: int() would also accept "1_000" and non-ASCII digits.
 _INTEGER = re.compile(r"[+-]?[0-9]+")
+
+# A plain ASCII decimal such as 0.7, .7 or 1 (no exponent, nan or inf).
+_DECIMAL = re.compile(r"[0-9]+(\.[0-9]*)?|\.[0-9]+")
 
 
 # ---------------------------------------------------------------------------
@@ -151,6 +166,7 @@ class Settings:
         DEFAULT_LOGIN_RATE_LIMIT_ACCOUNT_MAX_ATTEMPTS
     )
     password_hash_max_concurrency: int = DEFAULT_PASSWORD_HASH_MAX_CONCURRENCY
+    ai_category_min_confidence: float = DEFAULT_AI_CATEGORY_MIN_CONFIDENCE
 
     @property
     def is_production(self) -> bool:
@@ -245,6 +261,11 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
             "PASSWORD_HASH_MAX_CONCURRENCY",
             default=DEFAULT_PASSWORD_HASH_MAX_CONCURRENCY,
             maximum=MAX_PASSWORD_HASH_MAX_CONCURRENCY,
+        ),
+        ai_category_min_confidence=_read_unit_interval(
+            environ,
+            "AI_CATEGORY_MIN_CONFIDENCE",
+            default=DEFAULT_AI_CATEGORY_MIN_CONFIDENCE,
         ),
     )
 
@@ -381,6 +402,34 @@ def _read_int(
 
     if value > maximum:
         raise ConfigurationError(f"{name} must be at most {maximum}.")
+
+    return value
+
+
+def _read_unit_interval(
+    environ: Mapping[str, str],
+    name: str,
+    *,
+    default: float,
+) -> float:
+    """A decimal number from 0 to 1 inclusive."""
+
+    raw = _read_optional(environ, name)
+
+    if raw is None:
+        return default
+
+    text = raw.strip()
+
+    if not _DECIMAL.fullmatch(text):
+        raise ConfigurationError(
+            f"{name} must be a decimal number from 0 to 1 (for example 0.7)."
+        )
+
+    value = float(text)
+
+    if not 0.0 <= value <= 1.0:
+        raise ConfigurationError(f"{name} must be from 0 to 1.")
 
     return value
 

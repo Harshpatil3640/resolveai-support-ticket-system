@@ -379,10 +379,11 @@
                         <article class="analytics-panel">
 
                             <div class="analytics-panel-heading">
-                                <h4>AI Predictions</h4>
+                                <h4>AI Suggestions</h4>
 
                                 <p>
-                                    Categories suggested by the ML model
+                                    Confident model suggestions; lower scores
+                                    count as "No confident suggestion"
                                 </p>
                             </div>
 
@@ -391,7 +392,7 @@
                                 class="analytics-chart-content"
                             >
                                 <p class="analytics-loading">
-                                    Loading AI prediction distribution...
+                                    Loading AI suggestion distribution...
                                 </p>
                             </div>
 
@@ -460,11 +461,30 @@
                             <h3>AI Model Performance</h3>
 
                             <p>
-                                Evaluation results from the held-out
-                                Bitext test dataset.
+                                Benchmark results on the held-out
+                                Bitext test dataset (synthetic e-commerce
+                                support messages).
                             </p>
                         </div>
                     </div>
+
+
+                    <!-- Benchmark disclaimer (text from the API) -->
+                    <div
+                        class="alert alert-warning small"
+                        id="benchmarkDisclaimer"
+                        role="note"
+                    >
+                        These are Bitext benchmark results, not measured
+                        accuracy on real ResolveAI tickets. Model scores are
+                        uncalibrated; staff always decide the final category.
+                    </div>
+
+
+                    <!-- Live model availability -->
+                    <p class="small text-secondary" id="modelStatus">
+                        Checking AI model status...
+                    </p>
 
 
                     <!-- Model information -->

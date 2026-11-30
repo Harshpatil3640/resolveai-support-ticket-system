@@ -1,0 +1,74 @@
+{
+  "manifest_schema_version": 1,
+  "model_version": "bitext-char-lr-2026.11.16",
+  "task": "ticket category suggestion (advisory, staff-only)",
+  "artifact": {
+    "file": "ticket_category_classifier.joblib",
+    "sha256": "e163352ff1dbb6948f3bf3a2068a587b2ba45d3f118cbd40aabf0463d8ea4fe8",
+    "size_bytes": 1008228,
+    "format": "joblib",
+    "committed": false
+  },
+  "labels": [
+    "ACCOUNT",
+    "CANCEL",
+    "CONTACT",
+    "DELIVERY",
+    "FEEDBACK",
+    "INVOICE",
+    "ORDER",
+    "PAYMENT",
+    "REFUND",
+    "SHIPPING",
+    "SUBSCRIPTION"
+  ],
+  "training_dataset": {
+    "identifier": "bitext/Bitext-customer-support-llm-chatbot-training-dataset (Bitext_Sample_Customer_Support_Training_Dataset_27K_responses-v11.csv)",
+    "source": "https://huggingface.co/datasets/bitext/Bitext-customer-support-llm-chatbot-training-dataset",
+    "licence": "CDLA-Sharing-1.0",
+    "nature": "Synthetic, templated e-commerce customer-support utterances; not ResolveAI tickets.",
+    "input_column": "instruction",
+    "target_column": "category",
+    "preparation": "ml/prepare_dataset.py: exact deduplication, group-aware stratified 64/16/20 train/validation/test split",
+    "training_split": "train + validation (ml/evaluate_final_model.py)"
+  },
+  "training_library": {
+    "scikit-learn": "1.9.1"
+  },
+  "features": {
+    "pipeline": [
+      "TfidfVectorizer",
+      "LogisticRegression"
+    ],
+    "vectorizer": {
+      "analyzer": "char_wb",
+      "ngram_range": [
+        3,
+        5
+      ],
+      "min_df": 2,
+      "max_df": 0.95,
+      "sublinear_tf": true
+    },
+    "classifier": {
+      "algorithm": "LogisticRegression",
+      "max_iter": 1000,
+      "random_state": 42
+    },
+    "inference_input": "NFKC-normalised ticket title + description, whitespace collapsed, first 2000 characters"
+  },
+  "benchmark": {
+    "scope": "Held-out Bitext test split only. Not a measurement of accuracy on real ResolveAI tickets.",
+    "metrics_report": "reports/final_test_metrics.json",
+    "confusion_matrix_report": "reports/final_test_confusion_matrix.csv",
+    "threshold_report": "reports/confidence_threshold_analysis.json",
+    "test_records": 4927,
+    "accuracy": 0.9991881469454029,
+    "macro_f1": 0.9992000984865946
+  },
+  "calibration": {
+    "status": "uncalibrated",
+    "score": "Highest LogisticRegression predict_proba value. Ranks predictions; it is not a probability of being correct.",
+    "analysis": "reports/confidence_threshold_analysis.json"
+  }
+}

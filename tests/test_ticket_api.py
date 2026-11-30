@@ -634,18 +634,11 @@ def test_create_ticket_saves_ai_prediction(
     client: TestClient,
     db_session: Session,
     auth_headers: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
+    fake_category_model,
 ) -> None:
     """Verify that an AI prediction is saved separately from final category."""
 
-    def mock_predict_category(description: str) -> tuple[str, float]:
-        assert description == "My card payment was declined."
-        return "PAYMENT", 0.97
-
-    monkeypatch.setattr(
-        "app.api.routes.tickets.predict_category",
-        mock_predict_category,
-    )
+    model = fake_category_model("PAYMENT", 0.97)
 
     payload = {
         "title": "Card payment failed",
@@ -663,8 +656,19 @@ def test_create_ticket_saves_ai_prediction(
 
     data = response.json()
 
+    # The model is given the title and the description.
+    assert model.calls == [
+        {
+            "title": "Card payment failed",
+            "description": "My card payment was declined.",
+        }
+    ]
+
     assert data["predicted_category"] == "PAYMENT"
     assert data["prediction_confidence"] == pytest.approx(0.97)
+    assert data["prediction_model_version"] == "test-model-1"
+    assert data["ai_suggestion"]["status"] == "suggested"
+    assert data["ai_suggestion"]["category"] == "PAYMENT"
 
     # AI prediction must not automatically set the final category.
     assert data["category"] is None
@@ -675,23 +679,18 @@ def test_create_ticket_saves_ai_prediction(
     assert saved_ticket.predicted_category == "PAYMENT"
     assert saved_ticket.category is None
     assert saved_ticket.prediction_confidence == pytest.approx(0.97)
+    assert saved_ticket.prediction_model_version == "test-model-1"
 
 
 def test_create_ticket_succeeds_when_ai_prediction_fails(
     client: TestClient,
     db_session: Session,
     auth_headers: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify that prediction failure does not prevent ticket creation."""
+    """Verify that prediction failure does not prevent ticket creation.
 
-    def mock_failed_prediction(description: str):
-        raise RuntimeError("ML model unavailable")
-
-    monkeypatch.setattr(
-        "app.api.routes.tickets.predict_category",
-        mock_failed_prediction,
-    )
+    The autouse ``no_category_model`` fixture makes the model unavailable.
+    """
 
     payload = {
         "title": "Unable to complete checkout",
@@ -713,6 +712,8 @@ def test_create_ticket_succeeds_when_ai_prediction_fails(
     assert data["title"] == payload["title"]
     assert data["predicted_category"] is None
     assert data["prediction_confidence"] is None
+    assert data["prediction_model_version"] is None
+    assert data["ai_suggestion"]["status"] == "unavailable"
     assert data["category"] is None
 
     saved_ticket = db_session.get(Ticket, data["id"])
@@ -721,6 +722,7 @@ def test_create_ticket_succeeds_when_ai_prediction_fails(
     assert saved_ticket.title == payload["title"]
     assert saved_ticket.predicted_category is None
     assert saved_ticket.prediction_confidence is None
+    assert saved_ticket.prediction_model_version is None
     assert saved_ticket.category is None
 
 
@@ -728,14 +730,11 @@ def test_agent_can_correct_category_without_changing_ai_prediction(
     client: TestClient,
     db_session: Session,
     auth_headers: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
+    fake_category_model,
 ) -> None:
     """Verify that agent corrections preserve the original AI prediction."""
 
-    monkeypatch.setattr(
-        "app.api.routes.tickets.predict_category",
-        lambda description: ("PAYMENT", 0.95),
-    )
+    fake_category_model("PAYMENT", 0.95)
 
     # Step 1: Create ticket with AI prediction.
     create_response = client.post(

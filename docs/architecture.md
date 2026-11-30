@@ -215,7 +215,9 @@ The `tickets` table will contain:
 - `description`: Ticket description
 - `requester_name`: Optional requester name
 - `predicted_category`: Original ML category suggestion
-- `prediction_confidence`: Model confidence estimate
+- `prediction_confidence`: Model confidence estimate (uncalibrated score)
+- `prediction_model_version`: Manifest version of the model that made the
+  prediction; `NULL` without a prediction (migration `0006`)
 - `category`: Final category, which may be empty until reviewed
 - `priority`: Low, Medium or High
 - `status`: Open, In Progress or Resolved
@@ -972,3 +974,93 @@ shared (Redis or database) rate-limit store are out of scope for this phase.
 - `tests/test_frontend_login.py`: the real sign-in page in headless
   Chrome/Edge with canned `401`/`429`/`500` responses.
 - `tests/test_configuration.py`: validation of the new settings.
+
+## 17. AI category suggestions (Phase 13B)
+
+### 17.1 Components
+
+| Component | Responsibility |
+|---|---|
+| `app/ml/predictor.py` | Manifest validation, SHA-256 verification, loading, inference input, prediction, suggestion state (`describe_suggestion`) |
+| `models/ticket_category_classifier.manifest.json` (committed) | Authorises exactly one artifact: version, SHA-256, labels, training data, library version, features, benchmark references, calibration status |
+| `models/ticket_category_classifier.joblib` (git-ignored) | The scikit-learn pipeline, provisioned locally |
+| `ml/write_model_manifest.py` | Writes the manifest for a locally produced artifact (reviewed, committed) |
+| `ml/analyse_confidence_threshold.py` | Coverage/accuracy per threshold, out-of-scope probes, calibration (`reports/confidence_threshold_analysis.json`) |
+| `app.state.category_model` | One `CategoryModel` per application, preloaded by the lifespan |
+
+The application stays a monolith: inference takes about 1 ms on CPU (about
+10 ms for 2,000 characters) inside the synchronous ticket-creation route, so
+a separate service would add deployment complexity without a benefit.
+
+### 17.2 Loading and integrity
+
+```text
+lifespan start-up ──► run_in_threadpool(CategoryModel.load)
+                         │  (lock; attempted once per application)
+                         ├─ read manifest (≤ 64 KiB) → validate fields
+                         ├─ manifest.artifact.file == fixed file name?
+                         ├─ read artifact bytes (≤ 64 MiB)
+                         ├─ sha256(bytes) == manifest.sha256?  (constant time)
+                         ├─ joblib.load(BytesIO(verified bytes))
+                         └─ predict_proba + classes_ == manifest labels
+                            + finite score on a fixed probe
+                         ▼
+               available ── or ── unavailable(reason code)
+```
+
+The bytes that were hashed are the bytes that are deserialised, so the file
+cannot be swapped between check and load. Paths are module constants;
+`create_app()` never passes one, and no setting exists for them. A failure
+logs one warning with a fixed reason code (never a path, checksum or
+exception text) and is not retried until restart. The application always
+starts; the ticket API is unaffected.
+
+### 17.3 Prediction and abstention
+
+`POST /api/tickets` calls `CategoryModel.predict(title, description)`,
+which never raises. The inference text is NFKC-normalised, whitespace is
+collapsed, and it is cut to 2,000 characters; NUL or empty text gives no
+prediction. The raw label, score and model version are stored; the final
+`category` is never written by the model.
+
+The staff-facing `ai_suggestion` is derived when a ticket is read, from the
+stored score and `AI_CATEGORY_MIN_CONFIDENCE` (default 0.70):
+`suggested` (score ≥ threshold), `no_confident_suggestion` (lower score;
+`category` null) or `unavailable` (no prediction). Abstention is a state,
+never a category. Operations analytics count suggestions the same way
+("No confident suggestion", "Unavailable").
+
+### 17.4 Visibility
+
+`TicketRead` (shared by every role) has no AI field. `StaffTicketRead` adds
+`predicted_category`, `prediction_confidence`, `prediction_model_version` and
+`ai_suggestion` as required fields, so a customer response can never
+validate as a staff one, and `CustomerTicketRead` cannot carry them. The
+model status endpoint (`GET /api/analytics/model-status`) and the benchmark
+(`GET /api/analytics/model-performance`, with its disclaimer) are staff
+only; `/api/health` is unchanged.
+
+### 17.5 Limits of the evidence
+
+The model is trained and benchmarked on synthetic Bitext e-commerce text.
+Benchmark figures are labelled as such and no live accuracy is reported.
+Measuring real accuracy, and any retraining, requires recorded staff
+accept/correct feedback and a category scheme that covers real tickets
+(planned for later Phase 13 steps).
+
+### 17.6 Tests
+
+- `tests/test_category_model.py`: verified loading (checksum mismatch and
+  tampering never reach deserialisation; missing, invalid, oversized and
+  undeserialisable artifacts; invalid manifests), fixed paths, one load
+  under eight concurrent first requests, inference input and the
+  2,000-character cap, abstention, log safety. Tiny models are trained in
+  the test; the production artifact is used only by a check that is
+  skipped when it is absent.
+- `tests/test_ticket_ai_api.py`: staff and customer visibility on create,
+  list and retrieve; storage of raw prediction and model version; failing,
+  tampered and missing models never blocking creation; model status
+  authorisation and content; start-up preload and start-up without a model;
+  the benchmark disclaimer.
+- `tests/test_migration_0006.py`: upgrade, downgrade and re-upgrade with
+  existing predicted tickets, schema equality, offline SQL.
