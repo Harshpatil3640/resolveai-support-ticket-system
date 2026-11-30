@@ -24,6 +24,12 @@ if TYPE_CHECKING:
     from app.models.user import User
 
 
+# Longest description accepted from clients, in characters. Enforced by the
+# request schemas only: the column stays unbounded ``Text`` with no CHECK
+# constraint, so longer descriptions stored earlier remain readable.
+MAX_TICKET_DESCRIPTION_LENGTH = 10_000
+
+
 class Ticket(Base):
     __tablename__ = "tickets"
 

@@ -41,7 +41,7 @@ RESOLVED_DETAIL = (
 )
 
 # Distinctive content, so tests can prove it never reaches the logs.
-SECRET_CONTENT = "Conversation-secret-4f1d my card ends 4242"
+SECRET_CONTENT = "Conversation-secret-4f1d my card ends tail-sentinel-QvZk"
 
 
 def _url(ticket_id: int) -> str:
@@ -293,6 +293,8 @@ def test_missing_ticket_returns_404(
         {"content": "Hello", "sender_role": "admin"},
         {"content": "Hello", "ticket_id": 2},
         {"content": "Hello", "created_at": "2020-01-01T00:00:00Z"},
+        {"content": "\x00"},
+        {"content": "Hel\x00lo"},
     ],
     ids=[
         "empty",
@@ -309,6 +311,8 @@ def test_missing_ticket_returns_404(
         "extra-sender-role",
         "extra-ticket-id",
         "extra-created-at",
+        "only-nul",
+        "inner-nul",
     ],
 )
 def test_invalid_bodies_return_422(
@@ -759,7 +763,7 @@ def test_message_content_never_reaches_the_logs(
     )
 
     assert "Conversation-secret-4f1d" not in logged
-    assert "4242" not in logged
+    assert "tail-sentinel-QvZk" not in logged
 
 
 def test_lock_time_out_returns_safe_500_and_writes_nothing(

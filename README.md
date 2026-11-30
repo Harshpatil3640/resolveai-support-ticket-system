@@ -109,6 +109,7 @@ resolveai-support-ticket-system/
 │   ├── core/
 │   │   ├── audit_logging.py       # resolveai.audit logger and record helpers
 │   │   ├── config.py              # validated settings, loaded at start-up
+│   │   ├── request_limits.py      # maximum request body size
 │   │   ├── roles.py               # admin, agent, customer
 │   │   ├── security.py            # password hashing and JWTs
 │   │   └── settings.py            # environment variable parsing and validation
@@ -474,6 +475,47 @@ The corrected category is stored independently of the original AI
 prediction. Only an administrator or the agent the ticket is assigned to may
 edit it. `expected_version` is optional on this endpoint; when given, the
 edit is rejected with `409` if the ticket changed in the meantime.
+
+### Input Limits and Request Errors
+
+Text is trimmed of leading and trailing whitespace **before** its length is
+checked. Lengths are in characters (Unicode code points).
+
+| Input | Limit |
+|---|---|
+| Ticket `title` | 3 to 200 characters |
+| Ticket `description` | 5 to 10,000 characters |
+| Ticket `requester_name`, `category` | at most 100 characters |
+| Message `content` | 1 to 10,000 characters |
+| Any HTTP request body | at most 131,072 bytes (128 KiB) |
+
+NUL characters (`\u0000`) are rejected in ticket text and messages. Ticket
+descriptions longer than 10,000 characters that were stored before this limit
+can still be read, and the ticket's other fields can still be edited.
+
+| Status | When | Response body |
+|---|---|---|
+| `400` | `Content-Length` is not a plain number, or several differ | `{"detail": "Invalid Content-Length header."}` |
+| `413` | The request body is larger than 128 KiB | `{"detail": "Request body is too large."}` |
+| `422` | A value is missing, of the wrong type or outside its limits, or the JSON is malformed | `{"detail": [...]}` |
+
+The body limit applies to every endpoint, including sign-in, whether the size
+is declared in `Content-Length` or the body is streamed. It is checked before
+authentication, so an oversized request is answered with `413` even without a
+token, and no handler or database work runs. On HTTP/1.x the `400` and `413`
+responses close the connection. (Uvicorn itself rejects most malformed
+`Content-Length` headers with a plain-text `400` before the application sees
+them.)
+
+Each entry of a `422` list has `type`, `loc`, `msg` and sometimes `ctx`.
+**Submitted values are never echoed back** (there is no `input` field).
+`loc` names the rejected field; for an unexpected field that is the name the
+client sent, shortened to 200 characters. At most 100 entries are listed; if
+there were more, the first 100 are returned with the header
+`X-Validation-Errors-Truncated: true`.
+
+There is **no time limit on receiving a request body**: protection against
+slow clients has to come from a reverse proxy in front of the application.
 
 ## Ticket Assignment and Agent Workflow
 
@@ -1141,7 +1183,8 @@ The API has no endpoint for deleting users. Deactivation:
 
 Request validation failures return `422` in FastAPI's list format, but **the
 submitted values are never echoed back** (no `input` field), so a rejected
-password or smuggled field never appears in a response:
+password or smuggled field never appears in a response (this holds for every
+endpoint, see [Input Limits and Request Errors](#input-limits-and-request-errors)):
 
 ```json
 {
@@ -1373,13 +1416,15 @@ records, send them to durable storage with your own handler.
 
 ## Running Tests
 
-Execute the complete automated test suite:
+Execute the complete automated test suite from the project root:
 
 ```cmd
-python -m pytest -v
+python -m pytest -q
 ```
 
-The current project test suite contains 1,136 passing tests.
+Use `python -m pytest` rather than the bare `pytest` command: running it as a
+module puts the project root on the import path, which the tests need to
+import `app`. Add `-v` to list every test.
 
 Run only the ticket workflow tests (assignment, claim, status transitions,
 history, versioning, privacy and concurrency):

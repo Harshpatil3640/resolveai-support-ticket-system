@@ -1,9 +1,12 @@
 import logging
+import math
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import SQLAlchemyError
@@ -16,6 +19,7 @@ from app.api.routes.admin import router as admin_router
 from app.api.routes.notifications import router as notifications_router
 from app.core.audit_logging import configure_audit_logging
 from app.core.config import settings
+from app.core.request_limits import MAX_REQUEST_BODY_BYTES, RequestSizeLimitMiddleware
 from app.core.settings import Settings
 from app.db.database import engine
 from app.db.errors import (
@@ -31,6 +35,15 @@ FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 logger = logging.getLogger(__name__)
 
 DATABASE_ERROR_DETAIL = "Internal server error."
+
+# Longest string kept in a validation error. Long enough for every fixed
+# message; it bounds submitted JSON keys, which appear in "loc".
+MAX_ERROR_TEXT_LENGTH = 200
+
+# Most entries one 422 response lists (a body of unknown keys can produce
+# thousands); the header says when some were left out.
+MAX_VALIDATION_ERRORS = 100
+VALIDATION_ERRORS_TRUNCATED_HEADER = "X-Validation-Errors-Truncated"
 
 # Administrative actions are logged at INFO, which an unconfigured logger
 # (or Uvicorn's default logging configuration) would drop. Configured here
@@ -118,6 +131,63 @@ async def database_error_handler(
     )
 
 
+def _json_safe(value: object) -> object:
+    """``value`` (already JSON-encodable) made safe to send as UTF-8 JSON.
+
+    Lone surrogates cannot be encoded as UTF-8 and NaN or Infinity are not
+    JSON, so either would turn the 422 response into a 500. Long strings
+    are shortened.
+    """
+
+    if isinstance(value, str):
+        text = value[:MAX_ERROR_TEXT_LENGTH]
+        return text.encode("utf-8", "replace").decode("utf-8")
+
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+
+    if isinstance(value, dict):
+        return {_json_safe(key): _json_safe(item) for key, item in value.items()}
+
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
+
+    return value
+
+
+async def validation_error_handler(
+    _request: Request,
+    error: RequestValidationError,
+) -> JSONResponse:
+    """FastAPI's 422 response, without the submitted values.
+
+    The same ``{"detail": [...]}`` list (type, loc, msg, ctx), but no
+    ``input``: it would repeat passwords, ticket text or a whole oversized
+    value back to the client. It is removed before encoding, because the
+    value itself may not be encodable. ``loc`` still names a rejected
+    field, which for an unexpected field is the client's own key.
+
+    Only the first ``MAX_VALIDATION_ERRORS`` errors are listed, in their
+    original order; ``X-Validation-Errors-Truncated: true`` is then set.
+    """
+
+    all_errors = error.errors()
+    errors = [
+        {key: value for key, value in item.items() if key != "input"}
+        for item in all_errors[:MAX_VALIDATION_ERRORS]
+    ]
+    headers = None
+
+    if len(all_errors) > MAX_VALIDATION_ERRORS:
+        headers = {VALIDATION_ERRORS_TRUNCATED_HEADER: "true"}
+
+    return JSONResponse(
+        status_code=422,
+        content={"detail": _json_safe(jsonable_encoder(errors))},
+        headers=headers,
+    )
+
+
 def health_check() -> dict[str, str]:
     """Return the health status of the ResolveAI API."""
 
@@ -150,6 +220,20 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     )
 
     application.add_exception_handler(SQLAlchemyError, database_error_handler)
+    application.add_exception_handler(
+        RequestValidationError,
+        validation_error_handler,
+    )
+
+    # Runs inside Starlette's ServerErrorMiddleware and outside
+    # ExceptionMiddleware and the router, so an oversized request is
+    # refused before routing, authentication or any database work.
+    # add_middleware() puts each new middleware outermost: anything that
+    # must also cover the 413 (such as CORS) has to be added after this.
+    application.add_middleware(
+        RequestSizeLimitMiddleware,
+        max_body_size=MAX_REQUEST_BODY_BYTES,
+    )
 
     application.add_api_route(
         "/api/health",

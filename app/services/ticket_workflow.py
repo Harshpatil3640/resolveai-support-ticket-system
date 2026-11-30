@@ -76,6 +76,14 @@ TICKET_STATUSES: tuple[str, ...] = (
     STATUS_RESOLVED,
 )
 
+# Ticket columns holding text that users type.
+TICKET_TEXT_FIELDS: tuple[str, ...] = (
+    "title",
+    "description",
+    "requester_name",
+    "category",
+)
+
 # Roles that can be assigned tickets. Exact stored values only.
 ASSIGNABLE_ROLES: frozenset[UserRole] = frozenset({UserRole.AGENT})
 
@@ -193,6 +201,17 @@ class InvalidTicketEventError(TicketWorkflowError, ValueError):
     """An event value is outside the approved set (a programming error)."""
 
 
+class InvalidTicketTextError(TicketWorkflowError, ValueError):
+    """A ticket's text field contains a NUL character.
+
+    The API's request schemas reject such text first; this guards every
+    other caller. The message never repeats the text.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("Ticket text must not contain NUL characters.")
+
+
 # ---------------------------------------------------------------------------
 # Pure rules
 # ---------------------------------------------------------------------------
@@ -260,6 +279,24 @@ def validate_status_transition(
         )
 
     return True
+
+
+def check_ticket_text(fields: Mapping[str, object]) -> None:
+    """Refuse NUL characters in the user-supplied text of a ticket.
+
+    ``fields`` holds the values about to be written, by column name; only
+    those in ``TICKET_TEXT_FIELDS`` are checked, and absent or None values
+    pass. Lengths and required fields are the request schemas' rules.
+
+    Raises:
+        InvalidTicketTextError: a text field contains a NUL character.
+    """
+
+    for name in TICKET_TEXT_FIELDS:
+        value = fields.get(name)
+
+        if isinstance(value, str) and "\x00" in value:
+            raise InvalidTicketTextError()
 
 
 def can_manage_ticket(actor: User | None, ticket: Ticket) -> bool:
@@ -890,8 +927,9 @@ def edit_ticket_with_result(
 ) -> StatusChangeResult:
     """Change a ticket's editable fields on behalf of ``actor_id``.
 
-    Checks, in order: every field is in ``EDITABLE_FIELDS`` and a new
-    status is a known status (before any database work); then, inside the
+    Checks, in order: every field is in ``EDITABLE_FIELDS``, a new status
+    is a known status and no new text contains a NUL character
+    (``check_ticket_text``), all before any database work; then, inside the
     serialised transaction, the actor exists and is active; the ticket
     exists; the actor may manage it (``can_manage_ticket``: an active
     administrator, or the agent it is assigned to); ``expected_version``
@@ -904,7 +942,8 @@ def edit_ticket_with_result(
 
     Raises:
         ValueError: a field outside ``EDITABLE_FIELDS``.
-        InvalidStatusTransitionError, TicketPermissionError,
+        InvalidTicketTextError, InvalidStatusTransitionError,
+        TicketPermissionError,
         TicketNotFoundError, TicketVersionConflictError, TypeError,
         sqlalchemy.exc.SQLAlchemyError.
     """
@@ -921,6 +960,8 @@ def edit_ticket_with_result(
 
     if "status" in updates and new_status not in TICKET_STATUSES:
         raise InvalidStatusTransitionError("Unknown ticket status.")
+
+    check_ticket_text(updates)
 
     def change() -> StatusChangeResult:
         state = _lock_for_ticket_change(

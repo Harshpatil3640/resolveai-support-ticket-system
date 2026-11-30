@@ -97,16 +97,18 @@ class TicketResolvedError(TicketWorkflowError):
 
 
 class InvalidTicketMessageError(TicketWorkflowError, ValueError):
-    """The message content is not acceptable (empty, blank or too long).
+    """The message content is not acceptable.
 
-    The API's request schema rejects such content first; this guards
-    every other caller. The message never repeats the content.
+    Empty, blank, too long or containing a NUL character. The API's request
+    schema rejects such content first; this guards every other caller. The
+    message never repeats the content.
     """
 
     def __init__(self) -> None:
         super().__init__(
             "Message content must be 1 to "
-            f"{MAX_MESSAGE_LENGTH:,} characters and not only whitespace."
+            f"{MAX_MESSAGE_LENGTH:,} characters, not only whitespace and "
+            "without NUL characters."
         )
 
 
@@ -247,7 +249,9 @@ def normalise_message_content(content: object) -> str:
 
     Raises:
         InvalidTicketMessageError: not a string, empty or whitespace-only
-            after stripping, or longer than ``MAX_MESSAGE_LENGTH``.
+            after stripping, longer than ``MAX_MESSAGE_LENGTH``, or
+            containing a NUL character (at which SQLite's ``length()``
+            stops, so the column's length CHECK cannot cover it).
     """
 
     if not isinstance(content, str):
@@ -255,7 +259,7 @@ def normalise_message_content(content: object) -> str:
 
     text = content.strip()
 
-    if not text or len(text) > MAX_MESSAGE_LENGTH:
+    if not text or len(text) > MAX_MESSAGE_LENGTH or "\x00" in text:
         raise InvalidTicketMessageError()
 
     return text
