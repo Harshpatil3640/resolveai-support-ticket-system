@@ -30,13 +30,15 @@ from app.core.audit_logging import (
     log_ticket_deletion,
     log_ticket_status_change,
 )
+from app.core.config import settings
 from app.core.roles import UserRole
 from app.db.database import get_db
 from app.db.errors import describe_rollback_failure, rollback_failure_of
-from app.ml.predictor import predict_category
+from app.ml.predictor import CategoryModel, describe_suggestion
 from app.models import Ticket, User
 from app.schemas.ticket import (
     MAX_DATABASE_INTEGER,
+    AISuggestion,
     AssigneeSummary,
     CustomerTicketRead,
     Priority,
@@ -223,11 +225,28 @@ def _ticket_owner_scope(user: User) -> int | None:
     return user.id
 
 
+def _ai_suggestion(ticket: Ticket) -> AISuggestion:
+    """The staff-facing suggestion state for a ticket's stored prediction."""
+
+    return AISuggestion(
+        **describe_suggestion(
+            predicted_category=ticket.predicted_category,
+            score=ticket.prediction_confidence,
+            model_version=ticket.prediction_model_version,
+            min_confidence=settings.ai_category_min_confidence,
+        )
+    )
+
+
 def _staff_read(ticket: Ticket) -> StaffTicketRead:
     assignee = ticket.assignee
 
     return StaffTicketRead(
         **TicketRead.model_validate(ticket).model_dump(),
+        predicted_category=ticket.predicted_category,
+        prediction_confidence=ticket.prediction_confidence,
+        prediction_model_version=ticket.prediction_model_version,
+        ai_suggestion=_ai_suggestion(ticket),
         is_assigned=ticket.assigned_to_user_id is not None,
         assigned_to_user_id=ticket.assigned_to_user_id,
         assignee=None if assignee is None else AssigneeSummary.model_validate(assignee),
@@ -277,6 +296,12 @@ def _log_status_change(
 # ---------------------------------------------------------------------------
 
 
+def get_category_model(request: Request) -> CategoryModel:
+    """The verified AI category model of the application serving this request."""
+
+    return request.app.state.category_model
+
+
 @router.post(
     "",
     response_model=TicketResponse,
@@ -287,44 +312,41 @@ def create_ticket_endpoint(
     ticket_data: TicketCreate,
     db: Annotated[Session, Depends(get_db)],
     current_user: Annotated[User, Depends(require_any_role)],
+    category_model: Annotated[CategoryModel, Depends(get_category_model)],
 ):
     """Create a support ticket with an optional AI category prediction.
+
+    The model sees the title and description (normalised, at most 2,000
+    characters; the stored ticket is unchanged). Its raw top category,
+    score and model version are stored apart from the final ``category``,
+    which the model never sets. An unavailable or failing model never
+    prevents ticket creation: the prediction fields stay empty.
 
     The ticket and its ``created`` history event are saved together.
     """
 
-    # Default values in case AI prediction is unavailable.
-    predicted_category = None
-    prediction_confidence = None
+    prediction = category_model.predict(
+        title=ticket_data.title,
+        description=ticket_data.description,
+    )
 
-    # Step 1: Attempt AI category prediction.
-    try:
-        predicted_category, prediction_confidence = predict_category(
-            ticket_data.description
-        )
-
+    if prediction is not None:
+        # Model version and outcome only: never the ticket text.
         logger.info(
-            "AI predicted ticket category: %s (probability: %.4f)",
-            predicted_category,
-            prediction_confidence,
+            "AI category prediction recorded (model %s, %s).",
+            prediction.model_version,
+            "suggestion"
+            if prediction.score >= settings.ai_category_min_confidence
+            else "below the suggestion threshold",
         )
-
-    except Exception:
-        # AI failure must never prevent ticket creation.
-        logger.exception(
-            "AI category prediction failed. "
-            "Creating ticket without an AI prediction."
-        )
-
-    # Step 2: Save the ticket regardless of prediction outcome.
-    ticket_fields = ticket_data.model_dump()
 
     ticket = create_ticket(
         db=db,
         creator=current_user,
-        **ticket_fields,
-        predicted_category=predicted_category,
-        prediction_confidence=prediction_confidence,
+        **ticket_data.model_dump(),
+        predicted_category=prediction.category if prediction else None,
+        prediction_confidence=prediction.score if prediction else None,
+        prediction_model_version=prediction.model_version if prediction else None,
     )
 
     return _ticket_response(ticket, current_user)

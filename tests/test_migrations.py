@@ -54,7 +54,8 @@ from app.db.migrations import (
 from app.db.schema_inspection import compare_schemas, describe_schema
 
 
-HEAD_REVISION = "0005"
+HEAD_REVISION = "0006"
+NOTIFICATIONS_REVISION = "0005"
 MESSAGES_REVISION = "0004"
 ASSIGNMENT_REVISION = "0003"
 TOKEN_VERSION_REVISION = "0002"
@@ -250,6 +251,10 @@ def test_revision_history_is_linear_baseline_to_head() -> None:
     assert script.get_heads() == [HEAD_REVISION]
     assert (
         script.get_revision(HEAD_REVISION).down_revision
+        == NOTIFICATIONS_REVISION
+    )
+    assert (
+        script.get_revision(NOTIFICATIONS_REVISION).down_revision
         == MESSAGES_REVISION
     )
     assert (
@@ -422,9 +427,10 @@ def test_existing_database_stamp_and_upgrade_preserves_data(
     assert _rows(legacy_database, "users") == [
         row + (0,) for row in users_before
     ]
-    # Every existing ticket is unchanged: unassigned, at version 1.
+    # Every existing ticket is unchanged: unassigned, at version 1, and
+    # without a recorded prediction model version.
     assert _rows(legacy_database, "tickets") == [
-        row + (None, None, 1) for row in tickets_before
+        row + (None, None, 1, None) for row in tickets_before
     ]
     assert _rows(legacy_database, "revoked_tokens") == revoked_before
 
@@ -1625,9 +1631,10 @@ def test_0003_upgrade_preserves_existing_rows(database_0002: Path) -> None:
     assert _current_revision(database_0002) == [HEAD_REVISION]
     assert _rows(database_0002, "users") == users_before
     assert _rows(database_0002, "revoked_tokens") == revoked_before
-    # Every ticket keeps every value; the new columns are NULL, NULL, 1.
+    # Every ticket keeps every value; the new columns are NULL, NULL, 1
+    # (and 0006's prediction_model_version is NULL).
     assert _rows(database_0002, "tickets") == [
-        row + (None, None, 1) for row in tickets_before
+        row + (None, None, 1, None) for row in tickets_before
     ]
     # No history is generated for existing tickets.
     assert _rows(database_0002, "ticket_events") == []
@@ -2007,9 +2014,9 @@ def test_0004_upgrade_preserves_every_phase_7_row(database_0003: Path) -> None:
 
     assert before["ticket_events"]  # the fixture really has history
 
-    command.upgrade(_config_for(database_0003), "head")
+    command.upgrade(_config_for(database_0003), MESSAGES_REVISION)
 
-    assert _current_revision(database_0003) == [HEAD_REVISION]
+    assert _current_revision(database_0003) == [MESSAGES_REVISION]
     # Users, tickets (assignment and versions included), history and
     # revoked tokens keep exactly the same rows.
     assert _phase_7_rows(database_0003) == before
@@ -2163,7 +2170,7 @@ def test_0004_downgrade_restores_0003_and_upgrades_again(
     config = _config_for(database_0003)
     reference_0003 = build_reference_schema(ASSIGNMENT_REVISION)
 
-    command.upgrade(config, "head")
+    command.upgrade(config, MESSAGES_REVISION)
 
     with _enforcing_connection(database_0003) as connection:
         _insert_message(connection)
@@ -2187,13 +2194,13 @@ def test_0004_downgrade_restores_0003_and_upgrades_again(
         ).fetchone() == (0,)
 
     # Re-upgrading works and starts with an empty conversation table.
-    command.upgrade(config, "head")
+    command.upgrade(config, MESSAGES_REVISION)
 
-    assert _current_revision(database_0003) == [HEAD_REVISION]
+    assert _current_revision(database_0003) == [MESSAGES_REVISION]
     assert _phase_7_rows(database_0003) == before
     assert _rows(database_0003, "ticket_messages") == []
     assert compare_schemas(
-        build_reference_schema("head"), _describe(database_0003)
+        build_reference_schema(MESSAGES_REVISION), _describe(database_0003)
     ) == []
 
     with _connect(database_0003) as connection:
@@ -2365,9 +2372,9 @@ def test_0005_upgrade_preserves_every_phase_9_row(database_0004: Path) -> None:
 
     assert len(before["ticket_messages"]) == 4  # the fixture really has messages
 
-    command.upgrade(_config_for(database_0004), "head")
+    command.upgrade(_config_for(database_0004), NOTIFICATIONS_REVISION)
 
-    assert _current_revision(database_0004) == [HEAD_REVISION]
+    assert _current_revision(database_0004) == [NOTIFICATIONS_REVISION]
     # Users, tickets, history, messages and revoked tokens keep exactly
     # the same rows.
     assert _phase_9_rows(database_0004) == before
@@ -2594,7 +2601,7 @@ def test_0005_downgrade_restores_0004_and_upgrades_again(
     config = _config_for(database_0004)
     reference_0004 = build_reference_schema(MESSAGES_REVISION)
 
-    command.upgrade(config, "head")
+    command.upgrade(config, NOTIFICATIONS_REVISION)
 
     with _enforcing_connection(database_0004) as connection:
         _insert_notification(connection)
@@ -2617,13 +2624,13 @@ def test_0005_downgrade_restores_0004_and_upgrades_again(
         ).fetchone() == (0,)
 
     # Re-upgrading works and starts with an empty notifications table.
-    command.upgrade(config, "head")
+    command.upgrade(config, NOTIFICATIONS_REVISION)
 
-    assert _current_revision(database_0004) == [HEAD_REVISION]
+    assert _current_revision(database_0004) == [NOTIFICATIONS_REVISION]
     assert _phase_9_rows(database_0004) == before
     assert _rows(database_0004, "notifications") == []
     assert compare_schemas(
-        build_reference_schema("head"), _describe(database_0004)
+        build_reference_schema(NOTIFICATIONS_REVISION), _describe(database_0004)
     ) == []
 
     with _connect(database_0004) as connection:
@@ -2680,7 +2687,7 @@ def test_0005_model_check_constraints_match_the_migration() -> None:
     migration = _load_migration_0005()
     source = MIGRATION_0005.read_text(encoding="utf-8")
 
-    assert migration.revision == HEAD_REVISION
+    assert migration.revision == NOTIFICATIONS_REVISION
     assert migration.down_revision == MESSAGES_REVISION
 
     model_checks = {

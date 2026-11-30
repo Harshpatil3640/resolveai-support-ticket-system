@@ -58,11 +58,15 @@ See [Ticket Assignment and Agent Workflow](#ticket-assignment-and-agent-workflow
 - Operations analytics and model evaluation for staff.
 
 ### AI Ticket Classification
-- Automatic category prediction during ticket creation.
-- Character-level TF-IDF feature extraction.
-- Logistic Regression classification.
-- Prediction probability stored separately from the final category.
-- Graceful handling of prediction failures.
+- Category suggestion during ticket creation, from the ticket title and
+  description (character-level TF-IDF + Logistic Regression).
+- Suggestions are advisory and staff-only; customers never receive AI data.
+- Confidence threshold with abstention ("No confident AI suggestion —
+  manual classification required").
+- Model artifact verified against a committed SHA-256 manifest before it is
+  loaded; the model version is stored with every prediction.
+- Graceful fallback: tickets are created normally when the model is
+  unavailable.
 - Human agents can correct the final ticket category without overwriting the original AI prediction.
 
 ### Machine Learning
@@ -153,14 +157,17 @@ resolveai-support-ticket-system/
 │   │
 │   └── ml/
 │       ├── __init__.py
-│       └── predictor.py
+│       └── predictor.py         # verified model loading, prediction, suggestions
 │
 ├── alembic/
 │   ├── env.py
 │   └── versions/
 │       ├── 0001_baseline_schema.py
 │       ├── 0002_add_users_token_version.py
-│       └── 0003_ticket_assignment_and_events.py
+│       ├── 0003_ticket_assignment_and_events.py
+│       ├── 0004_ticket_messages.py
+│       ├── 0005_notifications.py
+│       └── 0006_ticket_prediction_model_version.py
 │
 ├── frontend/
 │   ├── index.html                 # sign-in
@@ -187,13 +194,17 @@ resolveai-support-ticket-system/
 │   ├── train_char_baseline.py
 │   ├── inspect_remaining_errors.py
 │   ├── train_hybrid_baseline.py
-│   └── evaluate_final_model.py
+│   ├── evaluate_final_model.py
+│   ├── write_model_manifest.py      # authorise a regenerated artifact
+│   └── analyse_confidence_threshold.py
 │
 ├── data/
 │   ├── raw/                 # Downloaded dataset (not committed)
 │   └── processed/           # Prepared datasets (not committed)
 │
-├── models/                  # Locally generated ML model (not committed)
+├── models/
+│   ├── ticket_category_classifier.joblib         # generated locally (not committed)
+│   └── ticket_category_classifier.manifest.json  # committed: version, SHA-256, labels
 │
 ├── reports/
 │   ├── validation_metrics.json
@@ -203,7 +214,8 @@ resolveai-support-ticket-system/
 │   ├── hybrid_validation_metrics.json
 │   ├── hybrid_validation_confusion_matrix.csv
 │   ├── final_test_metrics.json
-│   └── final_test_confusion_matrix.csv
+│   ├── final_test_confusion_matrix.csv
+│   └── confidence_threshold_analysis.json
 │
 ├── tests/                       # pytest suite (in-memory/temporary databases)
 │
@@ -346,36 +358,186 @@ The final model is saved locally as:
 models/ticket_category_classifier.joblib
 ```
 
-## AI Integration with FastAPI
+and authorised by the committed manifest
+`models/ticket_category_classifier.manifest.json` (see
+[Model integrity](#model-integrity)).
 
-The trained classifier is integrated into the ticket creation endpoint.
+## AI Category Suggestions
 
-### Ticket Creation Workflow
+The trained classifier suggests a category for each new ticket. Suggestions
+are **advisory and staff-only**: staff decide the final category, and
+customers never see any AI information.
+
+### What the model is
+
+| Item | Value |
+|---|---|
+| Model | Character TF-IDF (`char_wb`, 3–5-grams) + Logistic Regression (scikit-learn 1.9.1) |
+| Version | `bitext-char-lr-2026.11.16` |
+| Training data | Bitext customer-support dataset (synthetic, templated e-commerce messages) |
+| Labels | `ACCOUNT`, `CANCEL` (cancellation fee), `CONTACT`, `DELIVERY`, `FEEDBACK`, `INVOICE`, `ORDER`, `PAYMENT`, `REFUND`, `SHIPPING` (shipping address), `SUBSCRIPTION` (newsletter) |
+| Score | Highest class probability; **uncalibrated** |
+
+The 11 labels are the model's vocabulary, not a restriction on human
+classification: staff may enter any category (for example "Technical
+issue") when none of the labels fits. The model has no "other" class, so it
+always picks one of its labels; the confidence threshold below is what lets
+it abstain.
+
+### Ticket creation workflow
 
 1. An authenticated user (customer, agent or administrator) submits a ticket.
-2. The API sends the ticket description to the AI predictor.
-3. The predictor returns a category and probability estimate.
-4. The API stores the prediction separately from the final category.
-5. The ticket and its `created` history event are saved together; the
+2. The model receives the ticket **title and description**, NFKC-normalised
+   with whitespace collapsed and cut to the first **2,000 characters**. Only
+   this inference copy is shortened; the stored ticket keeps its full text
+   (descriptions up to 10,000 characters, as before).
+3. The raw top label, its score and the model version are stored in
+   `predicted_category`, `prediction_confidence` and
+   `prediction_model_version`. The final `category` is never set by the
+   model.
+4. The ticket and its `created` history event are saved together; the
    ticket starts Open and unassigned.
-6. An administrator or the assigned agent can confirm or correct the final
+5. An administrator or the assigned agent confirms or corrects the final
    category.
 
-Prediction failure does not prevent ticket creation. In that situation, the prediction fields remain empty.
+If the model is unavailable or inference fails, the ticket is still created
+and the three prediction fields stay empty. Nothing about the ticket text is
+ever logged; the log records only the model version and whether the score
+reached the threshold.
 
-### Human-in-the-Loop Classification
+### Confidence threshold and abstention
 
-ResolveAI maintains two separate fields:
+`AI_CATEGORY_MIN_CONFIDENCE` (default **0.70**, any value from 0 to 1) is the
+lowest score shown as a suggestion. Staff responses include an
+`ai_suggestion` object derived from the stored score and the current
+setting:
 
-| Field | Purpose |
-|---|---|
-| `predicted_category` | Original AI-generated category |
-| `category` | Final category assigned or confirmed by the human agent |
-| `prediction_confidence` | Highest predicted class probability |
+| `status` | Meaning | `category` |
+|---|---|---|
+| `suggested` | Score ≥ threshold | the suggested label |
+| `no_confident_suggestion` | A score exists but is below the threshold: "No confident AI suggestion — manual classification required." | `null` |
+| `unavailable` | No prediction (model unavailable, or ticket predates the model) | `null` |
 
-An agent can change the final category without modifying the original AI prediction.
+The raw `predicted_category` and `prediction_confidence` stay in staff
+responses even below the threshold, so future evaluation can use them, but
+the interface shows only `ai_suggestion`. Because the state is derived when
+a ticket is read, changing the setting re-evaluates existing tickets.
 
-The probability returned by the classifier is a model estimate and has not been calibrated as a guarantee of correctness.
+**How 0.70 was chosen.** `python -m ml.analyse_confidence_threshold` writes
+[`reports/confidence_threshold_analysis.json`](reports/confidence_threshold_analysis.json).
+It selects on the Bitext validation split (scored by a model trained on the
+training split only), confirms on the untouched test split with the
+production model, and adds 30 hand-written out-of-scope probes (IT, HR and
+facilities requests, nonsense) and 20 hand-written in-scope probes phrased
+as tickets. The probes were written for this analysis, are not real
+customer data and are far too few to measure accuracy. Rule: among
+thresholds keeping at least 99% of Bitext validation predictions, take the
+one that abstains on the most out-of-scope probes (lowest on a tie). The
+rule was chosen after reviewing the curves.
+
+| Threshold | Bitext validation: suggested / correct when suggested | Bitext test: suggested / correct | Out-of-scope probes abstained | In-scope probes: suggested / correct |
+|---:|---|---|---:|---|
+| 0.50 | 99.8% / 100% | 99.8% / 99.98% | 86.7% | 90% / 100% |
+| 0.60 | 99.6% / 100% | 99.6% / 99.98% | 93.3% | 90% / 100% |
+| **0.70** | **99.3% / 100%** | **99.3% / 100%** | **96.7%** | **70% / 100%** |
+| 0.80 | 98.1% / 100% | 98.3% / 100% | 96.7% | 60% / 100% |
+| 0.90 | 92.3% / 100% | 94.4% / 100% | 96.7% | 45% / 100% |
+
+Abstaining costs little (staff classify manually, as they always may), so
+the rule favours it. On the Bitext test split the expected calibration
+error is 0.031 (Brier score 0.0046); that describes synthetic data only.
+**No threshold guarantees a correct suggestion on real ResolveAI tickets**,
+and a score is not a probability of being correct. The three tickets that
+existed before this change scored 0.31–0.60, below the threshold: real
+tickets look different from the training data.
+
+### Model integrity
+
+The model file is a joblib (pickle) file, and loading a pickle can run
+code, so the application loads it only after verifying it
+(`app/ml/predictor.py`):
+
+- Fixed paths: `models/ticket_category_classifier.joblib` and the committed
+  manifest `models/ticket_category_classifier.manifest.json`. No setting,
+  request or upload can change them.
+- The manifest records the model version, SHA-256, labels, training data,
+  scikit-learn version, feature configuration, benchmark references and
+  calibration status.
+- The artifact is read into memory (at most 64 MiB) and its SHA-256 compared
+  with the manifest **before** it is deserialised; only the verified bytes
+  are loaded. The loaded object must have exactly the manifest's labels and
+  must score a fixed probe sensibly.
+- Any failure (`manifest_missing`, `manifest_invalid`, `artifact_missing`,
+  `artifact_too_large`, `checksum_mismatch`, `load_failed`,
+  `invalid_model`) makes suggestions unavailable. The application still
+  starts and tickets are still created. One warning with the reason code is
+  logged, never a path, checksum or stack trace.
+- The model is loaded once, at start-up (in a worker thread) or on first
+  use, under a lock, so concurrent first requests share a single instance.
+  A failed load is not retried: restart the application after fixing it.
+
+### Provisioning the model artifact
+
+The model file is **not committed** (`models/*.joblib` is git-ignored, and
+the dataset it is derived from is not redistributed); only its manifest is.
+A fresh clone therefore has no model, and AI suggestions are unavailable
+until you provision it:
+
+1. Download the dataset ([4. Download the dataset](#4-download-the-dataset)).
+2. `python -m ml.prepare_dataset`, then `python -m ml.evaluate_final_model`.
+3. The regenerated file is not guaranteed to be byte-identical to the
+   authorised one, so it will normally fail the checksum check. Authorise
+   it deliberately with a **new** version, review the result, and commit the
+   manifest through a pull request:
+
+   ```cmd
+   python -m ml.write_model_manifest --version bitext-char-lr-YYYY.MM.DD
+   python -m ml.analyse_confidence_threshold
+   ```
+
+   Writing the manifest is what allows the application to unpickle that
+   file, so only do it for a file you produced yourself from this pipeline.
+
+Alternatively, copy the authorised artifact from a trusted location. It is
+accepted only if its SHA-256 matches the committed manifest.
+
+### Model status
+
+`GET /api/analytics/model-status` (administrators and agents) reports
+whether the model is loaded, its version and labels, the threshold, that the
+score is uncalibrated, and a fixed reason code when it is unavailable. The
+public `/api/health` endpoint is unchanged and says nothing about the model.
+
+### Human-in-the-loop classification
+
+| Field | Purpose | Visible to |
+|---|---|---|
+| `category` | Final category assigned or confirmed by staff | everyone |
+| `predicted_category` | Raw top label from the model | staff |
+| `prediction_confidence` | Raw, uncalibrated score of that label | staff |
+| `prediction_model_version` | Manifest version of the model that predicted | staff |
+| `ai_suggestion` | Suggestion state shown in the interface | staff |
+
+None of the prediction fields can be sent or edited by clients (`422`). An
+agent can change the final category without modifying the original
+prediction.
+
+### Benchmark limitations, feedback and retraining
+
+The benchmark figures above and on the analytics page are **Bitext
+test-split results**, not real-world ResolveAI accuracy, and the analytics
+page says so. No live accuracy is reported: the live database has only a
+handful of tickets and no record of whether staff accepted a suggestion.
+Before real-world accuracy can be reported or the model retrained on
+ResolveAI data, the project needs:
+
+- an explicit accept/correct action that records staff feedback, with the
+  model version (planned for a later Phase 13 step);
+- a categorisation scheme that covers the tickets ResolveAI actually
+  receives, including categories outside the 11 Bitext labels;
+- enough staff-confirmed tickets per category (as a rule of thumb at least
+  50–100 each, plus a time-based held-out test set) before measuring or
+  retraining.
 
 ## API Endpoints
 
@@ -401,7 +563,7 @@ attempts failed.
 
 | Method | Endpoint | Roles | Description |
 |---|---|---|---|
-| POST | `/api/tickets` | all | Create a ticket with AI prediction |
+| POST | `/api/tickets` | all | Create a ticket (with an AI category prediction when the model is available) |
 | GET | `/api/tickets` | all | List and filter tickets (customers: their own) |
 | GET | `/api/tickets/{ticket_id}` | all | Retrieve a ticket (customers: their own) |
 | PATCH | `/api/tickets/{ticket_id}` | admin, assigned agent | Update ticket information |
@@ -423,7 +585,8 @@ priority, category and text-search filters, and, for staff, the
 |---|---|---|
 | GET | `/api/analytics/summary` | Ticket totals by status |
 | GET | `/api/analytics/operations` | Category, prediction and priority distributions and daily trends |
-| GET | `/api/analytics/model-performance` | Saved evaluation of the classification model |
+| GET | `/api/analytics/model-performance` | Bitext benchmark evaluation of the model, with its disclaimer |
+| GET | `/api/analytics/model-status` | Whether the AI model is loaded, its version and the threshold |
 
 ### Administration (admin only)
 
@@ -454,15 +617,25 @@ Request body:
 }
 ```
 
-Example response fields:
+Example response fields for staff (customers receive the same ticket
+without any of the prediction fields):
 
 ```json
 {
   "id": 1,
   "title": "Card payment not working",
-  "predicted_category": "PAYMENT",
   "category": null,
+  "predicted_category": "PAYMENT",
   "prediction_confidence": 0.984,
+  "prediction_model_version": "bitext-char-lr-2026.11.16",
+  "ai_suggestion": {
+    "status": "suggested",
+    "category": "PAYMENT",
+    "score": 0.984,
+    "min_confidence": 0.7,
+    "model_version": "bitext-char-lr-2026.11.16",
+    "message": "AI suggestion. Staff confirm the final category."
+  },
   "priority": "High",
   "status": "Open"
 }
@@ -646,7 +819,9 @@ Reactivating the account does not restore assignments.
 
 Customers receive a reduced ticket model: `is_assigned` tells them whether
 someone is handling the request, but no assignee ID, name, assignment time
-or version is ever returned. A customer requesting another user's ticket
+or version is ever returned, and no AI prediction data
+(`predicted_category`, `prediction_confidence`,
+`prediction_model_version`, `ai_suggestion`). A customer requesting another user's ticket
 receives `404`, the same as for a ticket that does not exist, and the
 `assigned_to` filter and the history endpoint are refused.
 
@@ -733,7 +908,10 @@ This command:
 - Saves evaluation metrics and the confusion matrix.
 - Generates the model artifact locally.
 
-The generated model is required by the FastAPI predictor.
+The generated model is used by the FastAPI predictor only once it is
+authorised by the committed manifest; see
+[Provisioning the model artifact](#provisioning-the-model-artifact). Without
+it the application still runs, without AI suggestions.
 
 ### 8. Run the FastAPI application
 
@@ -809,6 +987,7 @@ message that names the variable but never shows its value.
 | `LOGIN_RATE_LIMIT_ACCOUNT_MAX_ATTEMPTS` | `20` | Integer from 1 to 10000. Failed sign-ins per account per window. |
 | `LOGIN_RATE_LIMIT_WINDOW_SECONDS` | `300` | Integer from 1 to 86400. Length of each window. |
 | `PASSWORD_HASH_MAX_CONCURRENCY` | `4` | Integer from 1 to 64. Argon2 operations allowed at once per process (about 64 MiB each). |
+| `AI_CATEGORY_MIN_CONFIDENCE` | `0.70` | Decimal from 0 to 1. Lowest (uncalibrated) model score shown to staff as an AI category suggestion; see [Confidence threshold and abstention](#confidence-threshold-and-abstention). |
 
 An empty value means "use the default", except for `SECRET_KEY`, which must be
 set.
@@ -1621,11 +1800,15 @@ To run the application locally, follow
 python -m uvicorn app.main:app --reload
 ```
 
-AI integration tests cover:
-
-- Successful ticket creation with AI prediction.
-- Ticket creation when AI prediction fails.
-- Human category correction without changing the original AI prediction.
+AI tests (`tests/test_category_model.py`, `tests/test_ticket_ai_api.py`,
+`tests/test_migration_0006.py`) cover checksum verification, missing,
+invalid and oversized artifacts, the fixed model path, concurrent first
+loads, the inference input (title + description, 2,000-character cap),
+abstention, staff-only visibility, start-up without a model, the
+benchmark disclaimer and migration `0006`. They use tiny models trained
+inside the tests or stand-in objects, never the production artifact (which
+CI does not have) and never assert real-world accuracy; the one check
+against the production artifact is skipped when it is not provisioned.
 
 ## Reports and Evaluation Artefacts
 
@@ -1640,6 +1823,11 @@ Individual validation and test error records are excluded because they contain o
 - The validation audit found all 27 dataset intents represented in both training and validation. Therefore, the current evaluation does not measure generalisation to entirely unseen intents.
 - The model may perform differently on unfamiliar wording, domain-specific requests, new categories and real customer conversations.
 - Prediction probabilities are not calibrated confidence guarantees.
+- The 11 labels are e-commerce topics; technical, IT and other helpdesk
+  tickets have no matching label and are expected to fall below the
+  confidence threshold.
+- No staff feedback is recorded yet, so real-world accuracy cannot be
+  measured.
 - Production deployment should include evaluation on representative, independently collected customer-support data.
 
 ## Dataset Attribution and Licensing
@@ -1667,7 +1855,8 @@ Implemented:
 - SQLite database integration
 - Dataset inspection and preparation
 - ML model experiments and evaluation
-- AI ticket category prediction
+- AI ticket category prediction (checksum-verified, versioned model;
+  confidence threshold with abstention; staff-only suggestions)
 - Human-in-the-loop category correction
 - Role-based access control (`admin`, `agent`, `customer`)
 - Admin user management API with administrator safeguards
@@ -1680,12 +1869,13 @@ Implemented:
   sign-in failures, bounded Argon2 concurrency and authentication audit
   events
 - Web frontend with role-specific dashboards, ticket management and analytics
-- Alembic migrations through revision `0003`
+- Alembic migrations through revision `0006`
 - Automated API and integration tests
 
 Further development:
 - Admin user-management page in the web frontend (the API exists)
-- Model monitoring and retraining workflow
+- Staff accept/correct feedback on AI suggestions, then model monitoring
+  and a retraining workflow
 - Evaluation using real-world support-ticket data
 - Concurrency testing of admin and ticket workflow changes against a live
   PostgreSQL server (PostgreSQL is not yet a supported database)

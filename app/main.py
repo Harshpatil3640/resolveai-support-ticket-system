@@ -10,6 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import SQLAlchemyError
+from starlette.concurrency import run_in_threadpool
 
 
 from app.api.routes.auth import router as auth_router
@@ -30,6 +31,7 @@ from app.db.errors import (
     separate_rollback_failure,
 )
 from app.db.safe_logging import sanitised_database_logs
+from app.ml.predictor import CategoryModel
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
@@ -53,7 +55,7 @@ configure_audit_logging()
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
     """Application-lifetime setup.
 
     For as long as the API runs, SQLAlchemy's connection-pool log records
@@ -64,9 +66,16 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
     The audit logger is configured again on every start-up (idempotent),
     in case a logging configuration applied after import disabled it.
+
+    The AI category model is loaded and verified here (in a worker thread,
+    once per application), so the first ticket is not delayed by it. A
+    missing or invalid model only makes AI suggestions unavailable; it
+    never stops the application from starting.
     """
 
     configure_audit_logging()
+
+    await run_in_threadpool(app_.state.category_model.load)
 
     with sanitised_database_logs(engine):
         yield
@@ -225,7 +234,8 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     example, the production behaviour. Only the documentation URLs and the
     login rate limiter depend on the settings: every API route is the same
     in all environments. Each application gets its own limiter, on
-    ``app.state.login_rate_limiter``. The database is never migrated here
+    ``app.state.login_rate_limiter``, and its own AI category model, on
+    ``app.state.category_model``. The database is never migrated here
     (see docs/database-migrations.md).
     """
 
@@ -243,6 +253,10 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
 
     # One in-memory limiter per application instance (per process).
     application.state.login_rate_limiter = create_login_rate_limiter(app_settings)
+
+    # The AI category model, always from the fixed, manifest-verified
+    # location (app.ml.predictor). Loaded by the lifespan, or on first use.
+    application.state.category_model = CategoryModel()
 
     application.add_exception_handler(SQLAlchemyError, database_error_handler)
     application.add_exception_handler(

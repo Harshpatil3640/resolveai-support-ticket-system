@@ -4,7 +4,24 @@ from pathlib import Path
 from sqlalchemy import case, func, literal, select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.models import Ticket
+
+
+# Labels of the AI prediction chart for tickets without a suggestion.
+AI_UNAVAILABLE_LABEL = "Unavailable"
+AI_NO_CONFIDENT_SUGGESTION_LABEL = "No confident suggestion"
+
+BENCHMARK_DATASET = "Bitext customer-support dataset, held-out test split"
+
+BENCHMARK_DISCLAIMER = (
+    "These are results on the held-out test split of the Bitext dataset: "
+    "synthetic, templated e-commerce support messages. They do not measure "
+    "how accurate AI suggestions are on real ResolveAI tickets, and no "
+    "real-world accuracy is reported until enough staff-confirmed "
+    "categories exist. Model scores are uncalibrated and are not "
+    "probabilities of being correct; staff always decide the final category."
+)
 
 
 def get_ticket_summary(db: Session) -> dict[str, int]:
@@ -68,12 +85,30 @@ def get_category_distribution(
 
 def get_ai_prediction_distribution(
     db: Session,
+    min_confidence: float | None = None,
 ) -> list[dict[str, str | int]]:
-    """Calculate ticket counts for each AI-predicted category."""
+    """Count tickets by AI suggestion, as staff see it.
 
-    prediction_expression = func.coalesce(
-        func.nullif(Ticket.predicted_category, ""),
-        literal("Unavailable"),
+    A ticket counts under its suggested category only when its score
+    reaches ``min_confidence`` (default: ``AI_CATEGORY_MIN_CONFIDENCE``);
+    a lower or missing score counts as "No confident suggestion", and a
+    ticket without a prediction as "Unavailable".
+    """
+
+    if min_confidence is None:
+        min_confidence = settings.ai_category_min_confidence
+
+    prediction_expression = case(
+        (
+            func.coalesce(Ticket.predicted_category, "") == "",
+            literal(AI_UNAVAILABLE_LABEL),
+        ),
+        (
+            Ticket.prediction_confidence.is_(None)
+            | (Ticket.prediction_confidence < min_confidence),
+            literal(AI_NO_CONFIDENT_SUGGESTION_LABEL),
+        ),
+        else_=Ticket.predicted_category,
     )
 
     statement = (
@@ -236,6 +271,8 @@ def get_model_performance() -> dict:
         raise ValueError("The confusion matrix categories do not match the metrics report.")
 
     return {
+        "benchmark_dataset": BENCHMARK_DATASET,
+        "disclaimer": BENCHMARK_DISCLAIMER,
         "model": report["model"],
         "training_records": int(report["training_records"]),
         "test_records": int(report["test_records"]),

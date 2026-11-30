@@ -142,7 +142,11 @@ class TicketUpdate(_TicketTextRequest):
 
 
 class TicketRead(BaseModel):
-    """Define the ticket data returned by the API."""
+    """The ticket fields every role may see.
+
+    No AI prediction field: predictions are internal staff information
+    and are added by ``StaffTicketRead`` only.
+    """
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -154,11 +158,8 @@ class TicketRead(BaseModel):
 
     requester_name: str | None
 
-    predicted_category: str | None
-
+    # The staff-confirmed (final) category; never set by the AI model.
     category: str | None
-
-    prediction_confidence: float | None
 
     priority: Priority
 
@@ -169,6 +170,40 @@ class TicketRead(BaseModel):
     created_at: datetime
 
     updated_at: datetime
+
+
+AISuggestionStatus = Literal["suggested", "no_confident_suggestion", "unavailable"]
+
+
+class AISuggestion(BaseModel):
+    """The staff-facing AI category suggestion for one ticket.
+
+    Derived from the stored raw prediction and the configured
+    ``AI_CATEGORY_MIN_CONFIDENCE``:
+
+    * ``suggested``: ``category`` is the suggestion (score at or above
+      ``min_confidence``).
+    * ``no_confident_suggestion``: a score exists but is below
+      ``min_confidence``; ``category`` is null and staff classify the
+      ticket manually.
+    * ``unavailable``: no prediction was made (model unavailable or the
+      ticket predates the model); ``category`` is null.
+
+    ``score`` is the model's uncalibrated top-class probability, not a
+    probability that the suggestion is correct.
+    """
+
+    status: AISuggestionStatus
+
+    category: str | None
+
+    score: float | None
+
+    min_confidence: float
+
+    model_version: str | None
+
+    message: str
 
 
 class AssigneeSummary(BaseModel):
@@ -185,7 +220,9 @@ class CustomerTicketRead(TicketRead):
     """A ticket as a customer sees it.
 
     Says whether someone is handling the ticket, never who: no assignee
-    ID, name or other agent information.
+    ID, name or other agent information. No AI prediction metadata
+    (``predicted_category``, ``prediction_confidence``,
+    ``prediction_model_version``, ``ai_suggestion``) either.
     """
 
     is_assigned: bool
@@ -196,7 +233,20 @@ class StaffTicketRead(TicketRead):
 
     Every field is required, so a customer response can never be
     validated as this model.
+
+    The AI fields: ``predicted_category`` and ``prediction_confidence``
+    are the model's raw top label and score, kept even when they are too
+    low to be suggested; ``ai_suggestion`` is what staff are shown. None
+    of them is the final category (``category``).
     """
+
+    predicted_category: str | None
+
+    prediction_confidence: float | None
+
+    prediction_model_version: str | None
+
+    ai_suggestion: AISuggestion
 
     is_assigned: bool
 

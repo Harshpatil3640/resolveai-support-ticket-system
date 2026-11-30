@@ -35,7 +35,7 @@ from app.db.migrations import (
 )
 
 
-HEAD_REVISION = "0005"
+HEAD_REVISION = "0006"
 
 FAKE_HASH = "$argon2id$v=19$m=65536,t=3,p=4$ZmFrZS1zYWx0$ZmFrZS1oYXNoLXZhbHVl"
 RAW_DRIVER_TEXT = "driver detail leaked"

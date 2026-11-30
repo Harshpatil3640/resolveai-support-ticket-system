@@ -651,6 +651,11 @@ async function loadModelPerformance() {
 
         const data = await response.json();
 
+        // The benchmark is not real-world accuracy: always show why.
+        if (data.disclaimer) {
+            setElementText("benchmarkDisclaimer", data.disclaimer);
+        }
+
         // Model information.
         setElementText("modelName", data.model);
 
@@ -720,6 +725,46 @@ async function loadModelPerformance() {
 
 
 // =========================================
+// AI MODEL STATUS
+// =========================================
+
+async function loadModelStatus() {
+    try {
+        const response = await authenticatedFetch(
+            "/api/analytics/model-status"
+        );
+
+        await checkApiResponse(
+            response,
+            "Unable to retrieve the AI model status."
+        );
+
+        const status = await response.json();
+        const threshold = `${(status.min_confidence * 100).toFixed(0)}%`;
+
+        setElementText(
+            "modelStatus",
+            status.available
+                ? `AI suggestions are active: model ${status.model_version}, ` +
+                  `suggested only at a model score of ${threshold} or more ` +
+                  "(uncalibrated)."
+                : "AI suggestions are unavailable: the model is not loaded " +
+                  `(${status.unavailable_reason}). Tickets are created ` +
+                  "without AI suggestions."
+        );
+
+    } catch (error) {
+        if (getAccessToken()) {
+            setElementText(
+                "modelStatus",
+                "Unable to retrieve the AI model status."
+            );
+        }
+    }
+}
+
+
+// =========================================
 // INITIALISE ANALYTICS PAGE
 // =========================================
 
@@ -753,7 +798,8 @@ async function initialiseAnalytics() {
     // Load analytics independently.
     await Promise.all([
         loadOperationsAnalytics(),
-        loadModelPerformance()
+        loadModelPerformance(),
+        loadModelStatus()
     ]);
 }
 

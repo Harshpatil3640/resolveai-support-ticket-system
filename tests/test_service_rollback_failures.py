@@ -261,14 +261,12 @@ def test_ticket_endpoint_output_is_safe_when_commit_and_rollback_fail(
     client: TestClient,
     db_session: Session,
     agent_headers: dict[str, str],
+    fake_category_model,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(
-        "app.api.routes.tickets.predict_category",
-        lambda description: ("PAYMENT", 0.9),
-    )
+    fake_category_model("PAYMENT", 0.9)
     _break_session(
         db_session,
         monkeypatch,
