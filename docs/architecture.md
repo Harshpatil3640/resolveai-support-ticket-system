@@ -883,3 +883,92 @@ and tested for SQLite only.
 
 All tests use in-memory or temporary databases and never touch
 `resolveai.db`.
+
+## 16. Authentication hardening and login rate limiting
+
+### 16.1 Request flow
+
+`POST /api/auth/login` (`app/api/routes/auth.py`):
+
+1. `RequestSizeLimitMiddleware` (128 KiB) and form validation: `username`
+   at most 255 characters, `password` at most 128, optional `grant_type`
+   must be `password`. Oversized values get `422` before anything else runs.
+2. The route takes the application's limiter from
+   `request.app.state.login_rate_limiter` (one per `create_app()` call),
+   derives the client key from `request.client.host` and the account digest
+   from the username, and calls `reserve()`.
+3. Refused: `login.rate_limited` is logged and `429` with `Retry-After` is
+   returned. No query, no Argon2.
+4. Allowed: `authenticate_user()` runs exactly one Argon2 verification
+   (dummy hash for unknown accounts or unrecognised stored hashes; the real
+   hash, checked before `is_active`, otherwise). An unexpected exception
+   releases the reservation and propagates (`500`).
+5. Failure: `login.failure`, `401`. Success: `record_success()`, token,
+   `login.success`.
+
+The authentication service knows nothing about rate limiting; the route
+owns the reservation.
+
+### 16.2 Limiter (`app/core/rate_limit.py`)
+
+- Three buckets per attempt: `pair` (IP + account, 5), `ip` (20) and
+  `account` (20), within a shared window (300 s).
+- Fixed window per bucket, anchored at the bucket's first counted attempt;
+  one counter per bucket.
+- `reserve()` checks all three and counts the attempt in one critical
+  section under a `threading.Lock` (the route is synchronous and runs on
+  the thread pool), so concurrent in-flight attempts each hold a slot and
+  bursts cannot exceed the limit. Refused attempts are not counted.
+- `record_success()` deletes the `pair` bucket and refunds the attempt's
+  `ip` and `account` slots; `release()` refunds all three (server errors).
+- Storage: an `OrderedDict` whose insertion order equals expiry order (all
+  windows have the same length), so expired buckets are popped from the
+  front. Bounded to 10,000 buckets; when full, the oldest buckets not used by
+  the current attempt are evicted. Eviction never refuses a request.
+- Clock: injectable (`time.monotonic` by default) for deterministic tests.
+- Identifiers: IPv4 as is, IPv4-mapped IPv6 as IPv4, IPv6 as its /64 (zone
+  ID dropped), other hosts as `host:<name>` or `unknown`. Accounts as the
+  first 128 bits of HMAC-SHA256 over the normalised email, with a key
+  derived from `SECRET_KEY` (never the JWT key itself).
+- `Retry-After` = the longest remaining window among the full buckets,
+  rounded up, at least 1 second.
+
+State is per process and lost on restart; see the README for the
+one-worker requirement and reverse-proxy configuration.
+
+### 16.3 Argon2 resource protection (`app/core/security.py`)
+
+A process-wide `threading.BoundedSemaphore(PASSWORD_HASH_MAX_CONCURRENCY)`
+(default 4, about 256 MiB at 64 MiB per operation) wraps every Argon2 hash
+and verification, including the dummy verification, so unknown-account and
+wrong-password sign-ins are bounded alike. Argon2 parameters are unchanged.
+Waiting callers block on a thread-pool thread; the rate limiter keeps the
+number of such callers small. `create_user` hashes inside its serialised
+transaction, so under heavy sign-in load account creation may hold the
+SQLite write lock slightly longer.
+
+### 16.4 Audit events
+
+`auth_event` records on `resolveai.audit`: `login.success` (`user_id`),
+`login.failure` (`account_digest`, `client`), `login.rate_limited`
+(`limit`, `retry_after`, `account_digest`, `client`) and `logout`
+(`user_id`). Values are validated against fixed formats before logging;
+emails, passwords, hashes and tokens are never logged.
+
+### 16.5 Deliberately deferred
+
+Revoked-token cleanup, MFA, password-reset redesign, JWT key rotation and a
+shared (Redis or database) rate-limit store are out of scope for this phase.
+
+### 16.6 Tests
+
+- `tests/test_login_rate_limit.py`: limiter unit tests on a fake clock
+  (limits, windows, Retry-After, eviction, 50-thread races) and the login
+  API (429, spies proving refused attempts reach neither the database nor
+  Argon2, independence of the buckets, recovery, disabling, form limits).
+- `tests/test_auth_hardening.py`: one Argon2 verification per outcome
+  (spies, no wall-clock timing), malformed hashes, the Argon2 semaphore
+  under concurrency, and the authentication audit events with leak checks.
+- `tests/test_frontend_login.py`: the real sign-in page in headless
+  Chrome/Edge with canned `401`/`429`/`500` responses.
+- `tests/test_configuration.py`: validation of the new settings.

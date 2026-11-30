@@ -19,6 +19,7 @@ from app.api.routes.admin import router as admin_router
 from app.api.routes.notifications import router as notifications_router
 from app.core.audit_logging import configure_audit_logging
 from app.core.config import settings
+from app.core.rate_limit import LoginRateLimiter
 from app.core.request_limits import MAX_REQUEST_BODY_BYTES, RequestSizeLimitMiddleware
 from app.core.settings import Settings
 from app.db.database import engine
@@ -197,14 +198,35 @@ def health_check() -> dict[str, str]:
     }
 
 
+RATE_LIMIT_DISABLED_WARNING = (
+    "Login rate limiting is DISABLED (LOGIN_RATE_LIMIT_ENABLED=false) in "
+    "production: sign-in attempts are not limited."
+)
+
+
+def create_login_rate_limiter(app_settings: Settings) -> LoginRateLimiter:
+    """The application's login rate limiter (see ``app.core.rate_limit``).
+
+    Logs a warning when rate limiting is disabled in production; it is
+    never disabled silently.
+    """
+
+    if not app_settings.login_rate_limit_enabled and app_settings.is_production:
+        logger.warning(RATE_LIMIT_DISABLED_WARNING)
+
+    return LoginRateLimiter.from_settings(app_settings)
+
+
 def create_app(app_settings: Settings | None = None) -> FastAPI:
     """Build the ResolveAI application.
 
     ``app_settings`` defaults to the validated settings loaded at import
     (``app.core.config.settings``); tests pass their own to check, for
-    example, the production behaviour. Only the documentation URLs depend
-    on the settings: every API route is the same in all environments. The
-    database is never migrated here (see docs/database-migrations.md).
+    example, the production behaviour. Only the documentation URLs and the
+    login rate limiter depend on the settings: every API route is the same
+    in all environments. Each application gets its own limiter, on
+    ``app.state.login_rate_limiter``. The database is never migrated here
+    (see docs/database-migrations.md).
     """
 
     app_settings = app_settings or settings
@@ -218,6 +240,9 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
         **api_documentation_urls(app_settings),
     )
+
+    # One in-memory limiter per application instance (per process).
+    application.state.login_rate_limiter = create_login_rate_limiter(app_settings)
 
     application.add_exception_handler(SQLAlchemyError, database_error_handler)
     application.add_exception_handler(

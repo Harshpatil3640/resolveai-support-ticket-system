@@ -24,6 +24,22 @@ from app.models import User
 TEST_PASSWORD = "StrongPassword123!"
 
 
+@pytest.fixture(autouse=True)
+def reset_login_rate_limiter() -> Generator[None, None, None]:
+    """Give every test a fresh login rate limiter on the shared app.
+
+    All TestClient requests come from the same client ("testclient"), so
+    without this, failed sign-ins in one test would count against the
+    next and the outcome would depend on test order.
+    """
+
+    app.state.login_rate_limiter.reset()
+
+    yield
+
+    app.state.login_rate_limiter.reset()
+
+
 @pytest.fixture
 def db_session() -> Generator[Session, None, None]:
     """Provide an isolated in-memory SQLite session for each test."""

@@ -60,6 +60,52 @@ function hideLoginMessage() {
 
 
 // =========================================
+// RATE-LIMIT MESSAGES
+// =========================================
+
+// Retry-After is a whole number of seconds (the API never sends an
+// HTTP date). Anything else yields null and a message without a delay.
+function parseRetryAfterSeconds(value) {
+
+    if (typeof value !== "string" || !/^\d{1,6}$/.test(value.trim())) {
+        return null;
+    }
+
+    const seconds = Number(value.trim());
+
+    return seconds > 0 ? seconds : null;
+}
+
+
+function describeWait(seconds) {
+
+    if (seconds < 60) {
+        return seconds === 1 ? "1 second" : `${seconds} seconds`;
+    }
+
+    const minutes = Math.ceil(seconds / 60);
+
+    return minutes === 1 ? "1 minute" : `${minutes} minutes`;
+}
+
+
+function rateLimitMessage(response) {
+
+    const seconds = parseRetryAfterSeconds(
+        response.headers.get("Retry-After")
+    );
+
+    if (seconds === null) {
+        return "Too many sign-in attempts. Please wait a few minutes " +
+            "before trying again.";
+    }
+
+    return "Too many sign-in attempts. Please try again in " +
+        `${describeWait(seconds)}.`;
+}
+
+
+// =========================================
 // HANDLE LOGIN FORM SUBMISSION
 // =========================================
 
@@ -104,6 +150,12 @@ loginForm.addEventListener("submit", async function (event) {
 
             if (response.status === 401) {
                 throw new Error("Incorrect email or password.");
+            }
+
+            // Too many attempts: a friendly message with the wait from
+            // Retry-After. The server's own text is not shown.
+            if (response.status === 429) {
+                throw new Error(rateLimitMessage(response));
             }
 
             throw new Error(

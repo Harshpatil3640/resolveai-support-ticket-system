@@ -41,8 +41,10 @@ default handler, but ``dictConfig`` keeps the previous ``propagate`` value
 so such a configuration should state ``propagate`` explicitly.
 
 Records are written only through the fixed-field helpers at the end of
-this module (``log_admin_action`` and the ``log_ticket_*`` functions),
-which log safe fields only (IDs, action names, role and status values).
+this module (``log_admin_action``, the ``log_ticket_*`` and the
+``log_login_*``/``log_logout`` functions), which log safe fields only (IDs,
+action names, role and status values, keyed account digests and client
+network addresses).
 """
 
 import logging
@@ -157,6 +159,7 @@ def configure_audit_logging() -> logging.Logger:
 
 ADMIN_ACTION = "admin_action"
 TICKET_ACTION = "ticket_action"
+AUTH_EVENT = "auth_event"
 
 AuditValue = str | int | bool | None
 
@@ -167,6 +170,12 @@ _BARE_VALUE = re.compile(r"[A-Za-z0-9_.:-]+")
 _TICKET_STATUSES = frozenset({"Open", "In Progress", "Resolved"})
 _ASSIGNMENT_EVENT_TYPES = frozenset({"assigned", "reassigned", "unassigned"})
 _UNRECOGNISED = "unrecognised"
+
+_LIMIT_TYPES = frozenset({"pair", "ip", "account"})
+_ACCOUNT_DIGEST = re.compile(r"[0-9a-f]{32}")
+# What app.core.rate_limit.client_ip_key returns for an IP client: an IPv4
+# address or an IPv6 /64 network. Anything else is logged as "unknown".
+_CLIENT_NETWORK = re.compile(r"[0-9A-Fa-f.:]{2,45}(/64)?")
 
 
 def _format_value(value: AuditValue) -> str:
@@ -308,4 +317,96 @@ def log_ticket_deletion(*, actor_id: int, ticket_id: int) -> None:
             "actor_id": _id(actor_id),
             "ticket_id": _id(ticket_id),
         },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Authentication records ("auth_event")
+#
+# Only the user ID (after a successful sign-in or sign-out), the keyed
+# account digest (app.core.rate_limit.account_digest: an HMAC of the
+# normalised email under a key derived from SECRET_KEY) and the client's
+# network address are logged. Never the email address, password, password
+# hash or token, and never WHY a sign-in failed: an unknown account, a
+# wrong password and an inactive account are all one "login.failure".
+#
+# Privacy: the client IP (an IPv4 address, or an IPv6 /64 network) is
+# personal data in many jurisdictions; keep these logs only as long as
+# needed for security monitoring.
+# ---------------------------------------------------------------------------
+
+
+def _account(value: object) -> str:
+    """A 32-hex-character account digest; anything else is "unrecognised"."""
+
+    if isinstance(value, str) and _ACCOUNT_DIGEST.fullmatch(value):
+        return value
+
+    return _UNRECOGNISED
+
+
+def _client(value: object) -> str:
+    """An IP address or IPv6 /64 network; anything else is "unknown"."""
+
+    if isinstance(value, str) and _CLIENT_NETWORK.fullmatch(value):
+        return value
+
+    return "unknown"
+
+
+def log_login_success(*, user_id: int) -> None:
+    """``login.success``: an access token was issued."""
+
+    _emit_audit_record(
+        AUTH_EVENT,
+        {"action": "login.success", "user_id": _id(user_id)},
+    )
+
+
+def log_login_failure(*, account_digest: str, client: str) -> None:
+    """``login.failure``: the credentials were rejected (any reason)."""
+
+    _emit_audit_record(
+        AUTH_EVENT,
+        {
+            "action": "login.failure",
+            "account_digest": _account(account_digest),
+            "client": _client(client),
+        },
+    )
+
+
+def log_login_rate_limited(
+    *,
+    limited_by: tuple[str, ...],
+    retry_after: int,
+    account_digest: str,
+    client: str,
+) -> None:
+    """``login.rate_limited``: an attempt was refused with 429.
+
+    ``limit`` lists the full buckets (``pair``, ``ip``, ``account``),
+    comma-separated.
+    """
+
+    limits = [limit for limit in limited_by if limit in _LIMIT_TYPES]
+
+    _emit_audit_record(
+        AUTH_EVENT,
+        {
+            "action": "login.rate_limited",
+            "limit": ",".join(limits) or _UNRECOGNISED,
+            "retry_after": _id(retry_after),
+            "account_digest": _account(account_digest),
+            "client": _client(client),
+        },
+    )
+
+
+def log_logout(*, user_id: int) -> None:
+    """``logout``: an access token was revoked by its owner."""
+
+    _emit_audit_record(
+        AUTH_EVENT,
+        {"action": "logout", "user_id": _id(user_id)},
     )
