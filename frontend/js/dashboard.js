@@ -38,6 +38,10 @@ const RECENT_TICKET_LIMIT = 5;
 // (the API's maximum page size).
 const AGENT_ASSIGNED_FETCH_LIMIT = 100;
 
+// Longest ticket description the API accepts, in Unicode code points
+// (as the API counts them, not UTF-16 units).
+const MAX_DESCRIPTION_LENGTH = 10000;
+
 const STATUS_OPEN = "Open";
 const STATUS_IN_PROGRESS = "In Progress";
 const STATUS_RESOLVED = "Resolved";
@@ -1057,6 +1061,21 @@ async function createTicket(event) {
 
         priority: formData.get("priority")
     };
+
+    // The textarea has no maxlength, which would silently cut pasted
+    // text. Nothing is sent and the form keeps what was typed.
+    if ([...ticketData.description].length > MAX_DESCRIPTION_LENGTH) {
+
+        showCreateTicketMessage(
+            "Description must contain at most " +
+            `${MAX_DESCRIPTION_LENGTH.toLocaleString("en-US")} characters.`
+        );
+
+        createTicketAlert.scrollIntoView({ block: "nearest" });
+
+        return;
+
+    }
 
     // Display loading state.
     saveTicketButton.disabled = true;

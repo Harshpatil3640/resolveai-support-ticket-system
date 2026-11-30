@@ -7,7 +7,11 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.db.errors import roll_back_keeping_primary
 from app.models import Ticket, User
-from app.services.ticket_workflow import EVENT_CREATED, record_ticket_event
+from app.services.ticket_workflow import (
+    EVENT_CREATED,
+    check_ticket_text,
+    record_ticket_event,
+)
 
 
 # Fields that a support agent is allowed to modify.
@@ -59,7 +63,20 @@ def create_ticket(
     the commit) everything is rolled back and the original failure is
     re-raised; a failed rollback is attached as a secondary failure
     (``app.db.errors.rollback_failure_of``).
+
+    Text containing a NUL character is refused with
+    ``InvalidTicketTextError`` before anything is added to the session.
     """
+
+    # Before Ticket(): setting ``creator`` already adds it to the session.
+    check_ticket_text(
+        {
+            "title": title,
+            "description": description,
+            "requester_name": requester_name,
+            "category": category,
+        }
+    )
 
     ticket = Ticket(
         creator=creator,
@@ -274,6 +291,8 @@ def update_ticket(
         raise ValueError(
             f"Fields cannot be updated: {sorted(invalid_fields)}"
         )
+
+    check_ticket_text(updates)
 
     for field, value in updates.items():
         setattr(ticket, field, value)

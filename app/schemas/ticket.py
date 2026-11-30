@@ -3,13 +3,16 @@ from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
     StringConstraints,
+    field_validator,
     model_validator,
 )
 
+from app.models.ticket import MAX_TICKET_DESCRIPTION_LENGTH
 from app.models.ticket_message import MAX_MESSAGE_LENGTH
 
 
@@ -32,17 +35,48 @@ UserId = Annotated[
 ]
 
 
-class TicketCreate(BaseModel):
-    """Validate data submitted when creating a ticket."""
+def _reject_nul(value: str | None) -> str | None:
+    """Refuse NUL characters; the message never repeats the value."""
+
+    if value is not None and "\x00" in value:
+        raise ValueError("Text must not contain NUL characters.")
+
+    return value
+
+
+class _TicketTextRequest(BaseModel):
+    """Configuration and text rules shared by ticket create and update.
+
+    Strings are stripped before their length limits are checked.
+    """
 
     model_config = ConfigDict(
         extra="forbid",
         str_strip_whitespace=True,
     )
 
+    @field_validator(
+        "title",
+        "description",
+        "requester_name",
+        "category",
+        # TicketCreate has no category.
+        check_fields=False,
+    )
+    @classmethod
+    def reject_nul_characters(cls, value: str | None) -> str | None:
+        return _reject_nul(value)
+
+
+class TicketCreate(_TicketTextRequest):
+    """Validate data submitted when creating a ticket."""
+
     title: str = Field(min_length=3, max_length=200)
 
-    description: str = Field(min_length=5)
+    description: str = Field(
+        min_length=5,
+        max_length=MAX_TICKET_DESCRIPTION_LENGTH,
+    )
 
     requester_name: str | None = Field(
         default=None,
@@ -52,13 +86,8 @@ class TicketCreate(BaseModel):
     priority: Priority = "Medium"
 
 
-class TicketUpdate(BaseModel):
+class TicketUpdate(_TicketTextRequest):
     """Validate fields that can be updated by an agent."""
-
-    model_config = ConfigDict(
-        extra="forbid",
-        str_strip_whitespace=True,
-    )
 
     title: str | None = Field(
         default=None,
@@ -69,6 +98,7 @@ class TicketUpdate(BaseModel):
     description: str | None = Field(
         default=None,
         min_length=5,
+        max_length=MAX_TICKET_DESCRIPTION_LENGTH,
     )
 
     requester_name: str | None = Field(
@@ -247,8 +277,8 @@ class TicketStatusUpdate(_TicketActionRequest):
 
 # A message body: a JSON string only (numbers, booleans and objects are
 # rejected, never coerced), stripped of leading and trailing whitespace,
-# then 1 to 10,000 characters. Whitespace-only text strips to "" and is
-# rejected.
+# then 1 to 10,000 characters with no NUL. Whitespace-only text strips to ""
+# and is rejected.
 MessageContent = Annotated[
     str,
     StringConstraints(
@@ -257,6 +287,7 @@ MessageContent = Annotated[
         min_length=1,
         max_length=MAX_MESSAGE_LENGTH,
     ),
+    AfterValidator(_reject_nul),
 ]
 
 

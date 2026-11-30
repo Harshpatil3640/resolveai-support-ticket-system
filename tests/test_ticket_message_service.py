@@ -263,8 +263,34 @@ def test_sender_role_is_a_snapshot(world: SimpleNamespace) -> None:
 
 @pytest.mark.parametrize(
     "content",
-    ["", "   ", "\n\t \r\n", "x" * (MAX_MESSAGE_LENGTH + 1), None, 42, b"bytes", ["a"]],
-    ids=["empty", "spaces", "whitespace", "too-long", "none", "int", "bytes", "list"],
+    [
+        "",
+        "   ",
+        "\n\t \r\n",
+        "x" * (MAX_MESSAGE_LENGTH + 1),
+        None,
+        42,
+        b"bytes",
+        ["a"],
+        "\x00",
+        "\x00hello",
+        "hel\x00lo",
+        "x" * 30 + "\x00",
+    ],
+    ids=[
+        "empty",
+        "spaces",
+        "whitespace",
+        "too-long",
+        "none",
+        "int",
+        "bytes",
+        "list",
+        "only-nul",
+        "leading-nul",
+        "inner-nul",
+        "trailing-nul",
+    ],
 )
 def test_invalid_content_is_rejected_before_any_database_work(
     world: SimpleNamespace,
@@ -283,6 +309,22 @@ def test_invalid_content_is_rejected_before_any_database_work(
 
     # The error never repeats the content.
     assert "x" * 20 not in str(error.value)
+
+
+def test_rejected_nul_content_creates_no_message_or_notification(
+    world: SimpleNamespace,
+) -> None:
+    with pytest.raises(InvalidTicketMessageError):
+        _send(world, world.customer, world.free, "Hello\x00there")
+
+    assert _count(world.db, TicketMessage) == 0
+    assert _count(world.db, Notification) == 0
+
+    # An ordinary message from the same sender still notifies.
+    _send(world, world.customer, world.free, "Hello there")
+
+    assert _count(world.db, TicketMessage) == 1
+    assert _count(world.db, Notification) > 0
 
 
 def test_content_is_stripped_and_maximum_length_accepted(world: SimpleNamespace) -> None:

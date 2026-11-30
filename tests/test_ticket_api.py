@@ -4,6 +4,7 @@ import pytest
 
 from fastapi.testclient import TestClient
 from app.services.ticket_service import create_ticket
+from app.services.ticket_workflow import InvalidTicketTextError
 from sqlalchemy.orm import Session
 
 from app.models import Ticket, User
@@ -1496,3 +1497,141 @@ def test_unknown_role_cannot_access_ticket_apis(
 
     assert ticket.status == "Open"
     assert db_session.query(Ticket).count() == ticket_count
+
+
+# ---------------------------------------------------------------------------
+# Text limits over HTTP
+# ---------------------------------------------------------------------------
+
+
+VALID_TICKET = {"title": "Payment issue", "description": "Customer was charged."}
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "status_code"),
+    [
+        ("title", "abc", 201),
+        ("title", "ab", 422),
+        ("title", "x" * 200, 201),
+        ("title", "x" * 201, 422),
+        ("title", "  " + "x" * 200 + "  ", 201),
+        ("title", "", 422),
+        ("title", "     ", 422),
+        ("title", 12345, 422),
+        ("title", "abc\x00def", 422),
+        ("description", "abcde", 201),
+        ("description", "abcd", 422),
+        ("description", "x" * 10_000, 201),
+        ("description", "x" * 10_001, 422),
+        ("description", "\n " + "x" * 10_000 + " \n", 201),
+        ("description", "", 422),
+        ("description", "        ", 422),
+        ("description", True, 422),
+        ("description", "abcde\x00", 422),
+        ("requester_name", "John\x00Smith", 422),
+    ],
+)
+def test_create_ticket_text_limits(
+    client: TestClient,
+    db_session: Session,
+    auth_headers: dict[str, str],
+    field: str,
+    value: object,
+    status_code: int,
+) -> None:
+    response = client.post(
+        "/api/tickets",
+        json={**VALID_TICKET, field: value},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == status_code
+
+    if status_code == 201:
+        assert response.json()[field] == value.strip()
+    else:
+        assert db_session.query(Ticket).count() == 0
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"title": "x" * 201},
+        {"title": "abc\x00"},
+        {"description": "x" * 10_001},
+        {"description": "     "},
+        {"description": "abcde\x00"},
+        {"requester_name": "\x00"},
+        {"category": "BILL\x00ING"},
+    ],
+)
+def test_update_ticket_rejects_invalid_text(
+    client: TestClient,
+    db_session: Session,
+    api_user: User,
+    auth_headers: dict[str, str],
+    updates: dict[str, str],
+) -> None:
+    ticket = create_ticket(db_session, creator=api_user, **VALID_TICKET)
+    _assign(db_session, ticket, api_user)
+
+    response = client.patch(
+        f"/api/tickets/{ticket.id}", json=updates, headers=auth_headers
+    )
+
+    assert response.status_code == 422
+    db_session.refresh(ticket)
+    assert ticket.title == VALID_TICKET["title"]
+    assert ticket.description == VALID_TICKET["description"]
+    assert ticket.requester_name is None
+    assert ticket.category is None
+
+
+def test_older_over_limit_description_stays_usable(
+    client: TestClient,
+    db_session: Session,
+    api_user: User,
+    auth_headers: dict[str, str],
+) -> None:
+    """Rows stored before the limit can be read and otherwise edited."""
+
+    long_text = "x" * 25_000
+    # The service layer does not apply the request limit.
+    ticket = create_ticket(
+        db_session, creator=api_user, title="Old ticket", description=long_text
+    )
+    _assign(db_session, ticket, api_user)
+    url = f"/api/tickets/{ticket.id}"
+
+    retrieved = client.get(url, headers=auth_headers)
+    listed = client.get("/api/tickets", headers=auth_headers)
+    updated = client.patch(url, json={"priority": "High"}, headers=auth_headers)
+    resent = client.patch(url, json={"description": long_text}, headers=auth_headers)
+
+    assert retrieved.status_code == 200
+    assert retrieved.json()["description"] == long_text
+    assert listed.json()[0]["description"] == long_text
+    assert updated.status_code == 200
+    assert updated.json()["priority"] == "High"
+    assert updated.json()["description"] == long_text
+    assert resent.status_code == 422
+
+
+def test_service_text_error_maps_to_422(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The schema rejects NUL first; the service error is still handled."""
+
+    def refuse(**_kwargs):
+        raise InvalidTicketTextError()
+
+    monkeypatch.setattr("app.api.routes.tickets.create_ticket", refuse)
+
+    response = client.post("/api/tickets", json=VALID_TICKET, headers=auth_headers)
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": "Ticket text must not contain NUL characters."
+    }

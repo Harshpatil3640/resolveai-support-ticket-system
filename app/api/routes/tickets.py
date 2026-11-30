@@ -72,6 +72,7 @@ from app.services.ticket_workflow import (
     AssigneeNotAssignableError,
     InvalidStatusTransitionError,
     InvalidTicketEventError,
+    InvalidTicketTextError,
     StatusChangeResult,
     TicketAlreadyAssignedError,
     TicketNotClaimableError,
@@ -141,7 +142,14 @@ def _ticket_http_error(error: Exception) -> HTTPException:
     ):
         return HTTPException(status.HTTP_409_CONFLICT, str(error))
 
-    if isinstance(error, (AssigneeNotAssignableError, InvalidTicketMessageError)):
+    if isinstance(
+        error,
+        (
+            AssigneeNotAssignableError,
+            InvalidTicketMessageError,
+            InvalidTicketTextError,
+        ),
+    ):
         return HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(error))
 
     if isinstance(error, InvalidTicketEventError):

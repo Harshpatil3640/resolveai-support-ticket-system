@@ -79,6 +79,9 @@ const UNASSIGNMENT_REASONS = Object.freeze({
 const MESSAGE_PAGE_SIZE = 50;
 const MAX_MESSAGE_LENGTH = 10000;
 
+// Longest ticket description the API accepts.
+const MAX_DESCRIPTION_LENGTH = 10000;
+
 
 // =========================================
 // PAGE STATE
@@ -962,8 +965,13 @@ function getTicketDetailsModal() {
                                     id="editTicketDescription"
                                     rows="4"
                                     minlength="5"
+                                    aria-describedby="editDescriptionHelp"
                                     required
                                 ></textarea>
+
+                                <div class="form-text" id="editDescriptionHelp">
+                                    Up to 10,000 characters.
+                                </div>
 
                             </div>
 
@@ -1530,12 +1538,22 @@ function normaliseOptionalText(value) {
 }
 
 
+// A textarea reports every line break as "\n". Compare stored text the
+// same way, so an untouched description with "\r\n" is not resent (and an
+// older over-limit one does not block edits to other fields).
+function normaliseMultilineText(value) {
+
+    return normaliseText(value).replace(/\r\n?/g, "\n");
+
+}
+
+
 // Compare the form against the snapshot; return only changed fields.
 function collectTicketChanges(snapshot) {
 
     const formValues = {
         title: normaliseText(getModalElement("editTicketTitle").value),
-        description: normaliseText(
+        description: normaliseMultilineText(
             getModalElement("editTicketDescription").value
         ),
         requester_name: normaliseOptionalText(
@@ -1550,7 +1568,7 @@ function collectTicketChanges(snapshot) {
 
     const originalValues = {
         title: normaliseText(snapshot.title),
-        description: normaliseText(snapshot.description),
+        description: normaliseMultilineText(snapshot.description),
         requester_name: normaliseOptionalText(snapshot.requester_name),
         category: normaliseOptionalText(snapshot.category),
         priority: snapshot.priority,
@@ -1588,8 +1606,22 @@ function validateTicketChanges(changes) {
 
     }
 
-    if ("description" in changes && changes.description.length < 5) {
-        return "Description must contain at least 5 characters.";
+    if ("description" in changes) {
+
+        // Code points, as the API counts them.
+        const length = messageLength(changes.description);
+
+        if (length < 5) {
+            return "Description must contain at least 5 characters.";
+        }
+
+        if (length > MAX_DESCRIPTION_LENGTH) {
+            return (
+                "Description must contain at most " +
+                `${MAX_DESCRIPTION_LENGTH.toLocaleString("en-US")} characters.`
+            );
+        }
+
     }
 
     if (

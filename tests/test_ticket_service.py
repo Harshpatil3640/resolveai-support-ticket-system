@@ -7,8 +7,8 @@ from sqlalchemy import event, func, select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from app.models import Ticket, User
-from app.services import ticket_service
+from app.models import Ticket, TicketEvent, User
+from app.services import ticket_service, ticket_workflow
 from app.services.ticket_service import (
     count_tickets,
     create_ticket,
@@ -17,6 +17,7 @@ from app.services.ticket_service import (
     get_tickets,
     update_ticket,
 )
+from app.services.ticket_workflow import InvalidTicketTextError, edit_ticket
 
 
 @pytest.fixture
@@ -489,3 +490,155 @@ def test_load_assignee_avoids_one_query_per_ticket(
     assert names == {"Test Agent"}
     # One query for the tickets, one for all their assignees.
     assert len(statements) == 2
+
+
+# ---------------------------------------------------------------------------
+# NUL characters are refused by the service itself
+# ---------------------------------------------------------------------------
+
+
+TEXT_FIELDS = ("title", "description", "requester_name", "category")
+
+ORIGINAL = {
+    "title": "Original title",
+    "description": "Original description",
+    "requester_name": "Original name",
+    "category": "BILLING",
+}
+
+NUL_VALUES = ["\x00", "\x00Leading", "In\x00ner", "Trailing\x00"]
+
+
+def _stored_text(db_session: Session, ticket_id: int) -> dict[str, str]:
+    db_session.expire_all()
+    ticket = db_session.get(Ticket, ticket_id)
+
+    return {field: getattr(ticket, field) for field in TEXT_FIELDS}
+
+
+@pytest.fixture
+def admin(db_session: Session) -> User:
+    user = User(
+        name="Admin",
+        email="admin@example.test",
+        password_hash="test-hash",
+        role="admin",
+    )
+    db_session.add(user)
+    db_session.commit()
+
+    return user
+
+
+@pytest.mark.parametrize("value", NUL_VALUES)
+@pytest.mark.parametrize("field", TEXT_FIELDS)
+def test_create_ticket_rejects_nul(
+    db_session: Session,
+    test_user: User,
+    field: str,
+    value: str,
+) -> None:
+    with pytest.raises(InvalidTicketTextError) as error:
+        create_ticket(
+            db_session,
+            creator=test_user,
+            **{**ORIGINAL, field: value},
+        )
+
+    assert str(error.value) == "Ticket text must not contain NUL characters."
+    assert not db_session.new
+    db_session.commit()
+    assert db_session.scalar(select(func.count()).select_from(Ticket)) == 0
+    assert db_session.scalar(select(func.count()).select_from(TicketEvent)) == 0
+
+
+@pytest.mark.parametrize("value", NUL_VALUES)
+@pytest.mark.parametrize("field", TEXT_FIELDS)
+def test_update_ticket_rejects_nul_and_changes_nothing(
+    db_session: Session,
+    test_user: User,
+    field: str,
+    value: str,
+) -> None:
+    ticket = create_ticket(db_session, creator=test_user, **ORIGINAL)
+
+    with pytest.raises(InvalidTicketTextError):
+        update_ticket(db_session, ticket, {"priority": "High", field: value})
+
+    assert not db_session.dirty
+    assert _stored_text(db_session, ticket.id) == ORIGINAL
+    assert db_session.get(Ticket, ticket.id).priority == "Medium"
+
+
+@pytest.mark.parametrize("value", NUL_VALUES)
+@pytest.mark.parametrize("field", TEXT_FIELDS)
+def test_edit_ticket_rejects_nul_before_any_database_work(
+    db_session: Session,
+    admin: User,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: str,
+) -> None:
+    ticket = create_ticket(db_session, creator=admin, **ORIGINAL)
+
+    def must_not_lock(*_args, **_kwargs):
+        raise AssertionError("the database must not be touched")
+
+    monkeypatch.setattr(ticket_workflow, "_lock_for_ticket_change", must_not_lock)
+
+    with pytest.raises(InvalidTicketTextError):
+        edit_ticket(
+            db_session,
+            actor_id=admin.id,
+            ticket_id=ticket.id,
+            updates={field: value},
+        )
+
+    assert _stored_text(db_session, ticket.id) == ORIGINAL
+
+
+def test_valid_create_update_and_edit_still_work(
+    db_session: Session,
+    admin: User,
+) -> None:
+    ticket = create_ticket(
+        db_session,
+        creator=admin,
+        title="Zażółć \U0001f600",
+        description="line one\nline two\ttabbed",
+    )
+    assert ticket.requester_name is None
+    assert ticket.category is None
+
+    update_ticket(db_session, ticket, {"requester_name": "Name", "category": "ORDER"})
+    assert (ticket.requester_name, ticket.category) == ("Name", "ORDER")
+
+    edited = edit_ticket(
+        db_session,
+        actor_id=admin.id,
+        ticket_id=ticket.id,
+        updates={"title": "Edited", "requester_name": None, "category": None},
+    )
+    assert edited.title == "Edited"
+    assert (edited.requester_name, edited.category) == (None, None)
+
+
+def test_stored_nul_does_not_block_editing_other_fields(
+    db_session: Session,
+    admin: User,
+) -> None:
+    """Only the values being written are checked, not older stored text."""
+
+    ticket = create_ticket(db_session, creator=admin, **ORIGINAL)
+    ticket.description = "Older\x00text"
+    db_session.commit()
+
+    edited = edit_ticket(
+        db_session,
+        actor_id=admin.id,
+        ticket_id=ticket.id,
+        updates={"priority": "High"},
+    )
+
+    assert edited.priority == "High"
+    assert edited.description == "Older\x00text"
