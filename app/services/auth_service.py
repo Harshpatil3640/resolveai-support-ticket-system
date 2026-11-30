@@ -10,6 +10,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 from app.core.security import (
     TOKEN_VERSION_CLAIM,
     decode_access_token,
+    verify_dummy_password,
     verify_password,
 )
 from app.db.errors import roll_back_keeping_primary, rollback_failure_of
@@ -21,7 +22,19 @@ def authenticate_user(
     email: str,
     password: str,
 ) -> User | None:
-    """Verify user credentials and return an active user."""
+    """Verify user credentials and return an active user.
+
+    Exactly one Argon2 verification runs for every outcome, so the time
+    taken does not reveal whether the account exists or is active:
+
+    * unknown email: the password is checked against a dummy hash;
+    * existing account: the password is checked against its stored hash
+      (an unrecognised stored hash also falls back to the dummy hash);
+    * inactive account: the password is still checked first, then
+      rejected.
+
+    Every failure returns None, so callers answer each case identically.
+    """
 
     normalized_email = email.strip().lower()
 
@@ -30,12 +43,12 @@ def authenticate_user(
     )
 
     if user is None:
+        verify_dummy_password(password)
         return None
 
-    if not user.is_active:
-        return None
+    password_matches = verify_password(password, user.password_hash)
 
-    if not verify_password(password, user.password_hash):
+    if not password_matches or not user.is_active:
         return None
 
     return user

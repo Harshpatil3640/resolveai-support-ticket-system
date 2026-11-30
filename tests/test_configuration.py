@@ -519,6 +519,88 @@ def test_rate_limit_settings_are_validated(name: str, maximum: int) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("name", "maximum"),
+    [
+        ("LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS", 10_000),
+        ("LOGIN_RATE_LIMIT_ACCOUNT_MAX_ATTEMPTS", 10_000),
+        ("PASSWORD_HASH_MAX_CONCURRENCY", 64),
+    ],
+)
+def test_phase_12_integer_settings_are_validated(name: str, maximum: int) -> None:
+    attribute = name.lower()
+
+    assert getattr(load_settings(_environ(**{name: "3"})), attribute) == 3
+    assert getattr(load_settings(_environ(**{name: str(maximum)})), attribute) == (
+        maximum
+    )
+
+    for invalid, message in (
+        ("ten", f"{name} must be an integer."),
+        ("1.5", f"{name} must be an integer."),
+        ("0", f"{name} must be positive."),
+        ("-4", f"{name} must be positive."),
+        (str(maximum + 1), f"{name} must be at most {maximum}."),
+    ):
+        assert _error_message(_environ(**{name: invalid})) == message
+
+
+def test_phase_12_settings_have_documented_defaults() -> None:
+    loaded = load_settings(_environ())
+
+    assert loaded.login_rate_limit_enabled is True
+    assert loaded.login_rate_limit_max_attempts == 5
+    assert loaded.login_rate_limit_window_seconds == 300
+    assert loaded.login_rate_limit_ip_max_attempts == 20
+    assert loaded.login_rate_limit_account_max_attempts == 20
+    assert loaded.password_hash_max_concurrency == 4
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        ("true", True), ("TRUE", True), ("1", True), ("yes", True), ("on", True),
+        ("false", False), (" False ", False), ("0", False), ("no", False),
+        ("off", False), ("", True), ("   ", True),
+    ],
+)
+def test_login_rate_limit_enabled_is_a_boolean(configured: str, expected: bool) -> None:
+    loaded = load_settings(_environ(LOGIN_RATE_LIMIT_ENABLED=configured))
+
+    assert loaded.login_rate_limit_enabled is expected
+
+
+@pytest.mark.parametrize("configured", ["maybe", "disabled", "2", "enable"])
+def test_invalid_login_rate_limit_enabled_is_rejected(configured: str) -> None:
+    message = _error_message(_environ(LOGIN_RATE_LIMIT_ENABLED=configured))
+
+    assert message.startswith("LOGIN_RATE_LIMIT_ENABLED must be true or false")
+    assert configured not in message
+
+
+def test_phase_12_settings_repr_never_contains_the_secret() -> None:
+    loaded = load_settings(_environ(LOGIN_RATE_LIMIT_ENABLED="false"))
+
+    assert VALID_SECRET not in repr(loaded)
+    assert "login_rate_limit_enabled=False" in repr(loaded)
+
+
+def test_env_example_documents_every_phase_12_setting() -> None:
+    example = (Path(__file__).resolve().parents[1] / ".env.example").read_text(
+        encoding="utf-8"
+    )
+
+    for line in (
+        "LOGIN_RATE_LIMIT_ENABLED=true",
+        "LOGIN_RATE_LIMIT_MAX_ATTEMPTS=5",
+        "LOGIN_RATE_LIMIT_WINDOW_SECONDS=300",
+        "LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS=20",
+        "LOGIN_RATE_LIMIT_ACCOUNT_MAX_ATTEMPTS=20",
+        "PASSWORD_HASH_MAX_CONCURRENCY=4",
+    ):
+        assert line in example.splitlines()
+
+
 def test_settings_are_immutable() -> None:
     settings = load_settings(_environ())
 

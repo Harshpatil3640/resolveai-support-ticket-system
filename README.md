@@ -35,6 +35,10 @@ See [Ticket Assignment and Agent Workflow](#ticket-assignment-and-agent-workflow
 - Password hashing.
 - Protected API endpoints.
 - Token revocation during logout.
+- Login rate limiting per client IP + account, per client IP and per
+  account (`429` with `Retry-After`), with equal-cost responses for unknown
+  accounts, wrong passwords and inactive accounts.
+- Bounded Argon2 concurrency and authentication audit events.
 - Role-based access control with three roles: `admin`, `agent` and `customer`,
   enforced by the API on every request.
 
@@ -381,9 +385,17 @@ All ticket endpoints require authentication.
 
 | Method | Endpoint | Description |
 |---|---|---|
-| POST | `/api/auth/login` | Authenticate a user |
+| POST | `/api/auth/login` | Authenticate a user (rate limited; see [Login Rate Limiting](#login-rate-limiting-and-authentication-hardening)) |
 | GET | `/api/auth/me` | Retrieve the authenticated user's profile (including role) |
 | POST | `/api/auth/logout` | Revoke the current access token |
+
+`POST /api/auth/login` takes an OAuth2 password-grant form
+(`application/x-www-form-urlencoded`: `username` = email, at most 255
+characters, and `password`, at most 128). It answers `200` with a token,
+`401 {"detail": "Incorrect email or password."}` for every rejected sign-in
+(unknown account, wrong password or deactivated account alike), `422` for a
+missing or oversized field, and `429` with `Retry-After` when too many
+attempts failed.
 
 ### Tickets
 
@@ -752,7 +764,9 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 
 (PowerShell: `$env:APP_ENV = "production"`; or set `APP_ENV=production` in
 `.env`.) With `APP_ENV=production`, `/docs`, `/redoc` and `/openapi.json`
-are disabled unless `ENABLE_API_DOCS=true`. `--host 0.0.0.0` listens on every
+are disabled unless `ENABLE_API_DOCS=true`. Keep `--workers 1`: the login
+rate limiter keeps its counters in the worker's memory (see
+[Login Rate Limiting](#login-rate-limiting-and-authentication-hardening)). `--host 0.0.0.0` listens on every
 network interface, so other machines on the network can reach the server;
 use `--host 127.0.0.1` to keep it local. `--reload` must not be used in
 production: it watches the source tree and restarts the server on changes.
@@ -789,8 +803,12 @@ message that names the variable but never shows its value.
 | `DATABASE_URL` | `resolveai.db` in the project root | A SQLAlchemy URL. A relative SQLite path such as `sqlite:///data/resolveai.db` is resolved against the project root. |
 | `ENABLE_API_DOCS` | enabled in development and test, disabled in production | `true` or `false` (also `1`/`0`, `yes`/`no`, `on`/`off`). |
 | `LOG_FORMAT` | `text` | `text` or `json`. Reserved; not applied yet. |
-| `LOGIN_RATE_LIMIT_MAX_ATTEMPTS` | `5` | Integer from 1 to 1000. Reserved; rate limiting is not enforced yet. |
-| `LOGIN_RATE_LIMIT_WINDOW_SECONDS` | `300` | Integer from 1 to 86400. Reserved; rate limiting is not enforced yet. |
+| `LOGIN_RATE_LIMIT_ENABLED` | `true` | `true` or `false` (same spellings as `ENABLE_API_DOCS`). `false` in production logs a warning at start-up. |
+| `LOGIN_RATE_LIMIT_MAX_ATTEMPTS` | `5` | Integer from 1 to 1000. Failed sign-ins per client IP + account per window. |
+| `LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS` | `20` | Integer from 1 to 10000. Failed sign-ins per client IP (IPv6: per /64) per window. |
+| `LOGIN_RATE_LIMIT_ACCOUNT_MAX_ATTEMPTS` | `20` | Integer from 1 to 10000. Failed sign-ins per account per window. |
+| `LOGIN_RATE_LIMIT_WINDOW_SECONDS` | `300` | Integer from 1 to 86400. Length of each window. |
+| `PASSWORD_HASH_MAX_CONCURRENCY` | `4` | Integer from 1 to 64. Argon2 operations allowed at once per process (about 64 MiB each). |
 
 An empty value means "use the default", except for `SECRET_KEY`, which must be
 set.
@@ -804,6 +822,117 @@ ResolveAI currently supports **SQLite only**. The migration checks, the
 provisioning scripts and the concurrency handling are SQLite-specific, and no
 PostgreSQL driver is installed. The URL is never printed, because it may
 contain a password.
+
+## Login Rate Limiting and Authentication Hardening
+
+### How sign-in attempts are limited
+
+Every attempt on `POST /api/auth/login` is counted in three independent
+buckets (`app/core/rate_limit.py`):
+
+| Bucket | Key | Default limit |
+|---|---|---|
+| `pair` | client IP + account | 5 failed attempts per 300 s |
+| `ip` | client IP (IPv4 address; IPv6 grouped by /64) | 20 failed attempts per 300 s |
+| `account` | account (normalised email) | 20 failed attempts per 300 s |
+
+- The attempt is **reserved before** the database is queried or a password
+  is hashed, in one atomic step: if any bucket is full the request is
+  refused, otherwise it is counted in all three at once. Simultaneous
+  requests therefore cannot get past the limit.
+- A refused attempt gets `429 {"detail": "Too many sign-in attempts. Please
+  try again later."}` with `Retry-After: <seconds>`, the longest wait among
+  the full buckets. It never touches the database or Argon2, and the
+  response is identical for existing and unknown accounts. While a bucket is
+  full, even the correct password is refused.
+- A **failed** attempt stays counted. A **successful** sign-in clears the
+  `pair` bucket and returns its own slot to the `ip` and `account` buckets;
+  their earlier failures stay counted, so they count failures only and
+  ordinary sign-ins never lock anyone out. A server error (`500`) is not
+  counted.
+- Windows are fixed per bucket: a window starts with the bucket's first
+  counted attempt and lasts `LOGIN_RATE_LIMIT_WINDOW_SECONDS`.
+- Accounts are keyed by an HMAC-SHA256 digest of the normalised email (key
+  derived from `SECRET_KEY`); raw emails are never stored. Changing case or
+  adding spaces does not create a new bucket.
+- At most 10,000 buckets are kept. Expired buckets are removed on every
+  attempt; if the store is still full, the oldest buckets (closest to
+  expiring) are evicted. Memory stays at a few megabytes.
+
+The sign-in page shows, for example, "Too many sign-in attempts. Please try
+again in 5 minutes." using `Retry-After`.
+
+### Equal-cost responses
+
+Every rejected sign-in costs one Argon2 verification: an unknown email is
+checked against a dummy hash computed once at start-up, a deactivated
+account's password is verified before the account is rejected, and an
+unrecognised stored hash falls back to the dummy hash (and returns `401`, not
+`500`). Response times therefore do not reveal which emails have accounts.
+
+### Argon2 memory
+
+Argon2id (pwdlib's defaults, unchanged: 64 MiB, 3 passes, 4 lanes) runs at
+most `PASSWORD_HASH_MAX_CONCURRENCY` times at once per process, for hashing
+and verification alike. The default of 4 bounds Argon2 memory to about
+**256 MiB** (4 x 64 MiB). Further requests wait their turn. Raise it only if
+the server has memory to spare: 8 is about 512 MiB, 16 about 1 GiB.
+
+### Deployment limitations
+
+- **One worker.** Counters live in the worker process's memory. With
+  `--workers N` each worker counts separately, so the effective limits are
+  up to N times higher. The documented deployment uses one worker (SQLite
+  requires it anyway); a shared store (for example Redis) is needed before
+  running more.
+- **Restarts reset the counters.** A restart forgives every failed attempt.
+- **Lock-out of real users.** The per-account limit means someone who knows
+  an email address can block sign-ins to that account for up to one window
+  by failing 20 times from different addresses. The limit is set well above
+  the per-client limit to make this harder.
+- **Distributed attacks.** Attackers with many IP addresses are slowed down
+  per account but not stopped. MFA is not implemented.
+
+### Reverse proxies and the client IP
+
+The application uses only `request.client.host` and never reads
+`X-Forwarded-For` itself. Uvicorn replaces the client address with the
+`X-Forwarded-For` value **only** for connections from an address listed in
+`--forwarded-allow-ips` (default `127.0.0.1`).
+
+- **No proxy:** nothing to configure. Forwarded headers sent by remote
+  clients are ignored. Uvicorn does trust them from `127.0.0.1` by default
+  (so a proxy on the same host works without flags), which means a process
+  on the server itself can choose its client address; add
+  `--no-proxy-headers` if nothing local should be able to.
+- **Behind a reverse proxy** (nginx, Caddy, a load balancer): list the
+  proxy's own address(es) explicitly, and make the proxy **overwrite**
+  (not append to) `X-Forwarded-For`:
+
+  ```cmd
+  python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips=10.0.0.5
+  ```
+
+  ```nginx
+  proxy_set_header X-Forwarded-For $remote_addr;
+  proxy_set_header X-Forwarded-Proto $scheme;
+  ```
+
+- **Never use `--forwarded-allow-ips="*"`.** Any client could then choose
+  its own IP address and avoid the per-IP limits.
+- A proxy whose address is not trusted makes every client look like the
+  proxy, so all users share one IP bucket (20 failures from anyone block
+  everyone). Configure the trusted address before going live.
+
+### Production recommendations
+
+- Keep `LOGIN_RATE_LIMIT_ENABLED=true` (the default).
+- Run one Uvicorn worker, behind a reverse proxy that terminates HTTPS, with
+  the proxy's address in `--forwarded-allow-ips`.
+- Also limit request rates at the proxy if possible; the application limits
+  sign-ins only.
+- Send the audit log (below) to monitoring, and alert on bursts of
+  `login.failure` and `login.rate_limited`.
 
 ## Database Setup and Migrations
 
@@ -1232,7 +1361,8 @@ nothing.
 
 Every successful administrative change and ticket workflow action is
 recorded through the dedicated `resolveai.audit` logger
-(`app/core/audit_logging.py`), after its transaction has committed.
+(`app/core/audit_logging.py`), after its transaction has committed, and so
+is every sign-in, refused sign-in and sign-out.
 
 ### What is logged
 
@@ -1258,8 +1388,26 @@ Ticket actions (`ticket_action` records; every record also contains
 | `ticket.status_change` | A status actually changes (`PATCH` or `/status`) | `status_before`, `status_after` |
 | `ticket.delete` | A ticket (and its history) is deleted | (none) |
 
-Rejected requests and no-op changes (same role, status or assignee) are not
-logged. A value the application does not recognise (for example a legacy
+Authentication events (`auth_event` records):
+
+| Action | Logged when | Fields |
+|---|---|---|
+| `login.success` | A token is issued | `user_id` |
+| `login.failure` | Credentials are rejected (any reason) | `account_digest`, `client` |
+| `login.rate_limited` | A sign-in is refused with `429` | `limit` (`pair`, `ip`, `account`, comma-separated), `retry_after`, `account_digest`, `client` |
+| `logout` | A token is revoked by its owner | `user_id` |
+
+`account_digest` is the keyed HMAC of the normalised email used by the rate
+limiter (32 hex characters). It lets you correlate attempts on one account
+without logging the email; someone holding `SECRET_KEY` could test guessed
+emails against it, so treat the log as confidential. `login.failure` never
+says why a sign-in failed. `client` is the client's IPv4 address or IPv6
+/64 network (`unknown` when the client is not an IP address). **IP addresses
+are personal data** in many jurisdictions: keep these logs only as long as
+security monitoring needs them, and restrict who can read them.
+
+Other rejected requests and no-op changes (same role, status or assignee)
+are not logged. A value the application does not recognise (for example a legacy
 role) is logged as `unrecognised`. Ticket creation is recorded in the ticket
 history rather than the audit log.
 
@@ -1272,11 +1420,14 @@ Default output (one line per action, on standard error):
 2026-11-23T05:12:16.456Z INFO resolveai.audit: admin_action action=user.create actor_id=1 target_user_id=3 role=agent is_active=True
 2026-11-23T05:12:16.644Z INFO resolveai.audit: admin_action action=user.deactivate actor_id=1 target_user_id=2 is_active_before=True is_active_after=False unassigned_tickets=2
 2026-11-24T04:40:03.115Z INFO resolveai.audit: ticket_action action=ticket.claim actor_id=7 ticket_id=12 assignee_id=7
+2026-11-30T09:13:48.704Z INFO resolveai.audit: auth_event action=login.success user_id=1
+2026-11-30T09:13:48.717Z INFO resolveai.audit: auth_event action=login.failure account_digest=e91d4b16a7906496abfe5b50a6aca605 client=203.0.113.9
+2026-11-30T09:13:49.020Z INFO resolveai.audit: auth_event action=login.rate_limited limit=pair retry_after=300 account_digest=e91d4b16a7906496abfe5b50a6aca605 client=203.0.113.9
 ```
 
 The same fields are attached to each log record as a dictionary,
-`record.admin_action` or `record.ticket_action`, for handlers or formatters
-that build structured output themselves.
+`record.admin_action`, `record.ticket_action` or `record.auth_event`, for
+handlers or formatters that build structured output themselves.
 
 ### Default behaviour
 
@@ -1525,6 +1676,9 @@ Implemented:
   persistent ticket history
 - Automatic unassignment when an agent is deactivated or loses the agent role
 - Audit logging of administrative and ticket workflow actions (log stream only)
+- Login rate limiting (per client IP + account, IP and account), equal-cost
+  sign-in failures, bounded Argon2 concurrency and authentication audit
+  events
 - Web frontend with role-specific dashboards, ticket management and analytics
 - Alembic migrations through revision `0003`
 - Automated API and integration tests

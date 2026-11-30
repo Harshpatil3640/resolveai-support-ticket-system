@@ -24,8 +24,18 @@ Variables (all optional except ``SECRET_KEY``; see ``.env.example``):
                                     on/off). Default: enabled except in
                                     production.
 ``LOG_FORMAT``                      ``text`` (default) or ``json``.
-``LOGIN_RATE_LIMIT_MAX_ATTEMPTS``   Integer 1..1000. Default 5.
+``LOGIN_RATE_LIMIT_ENABLED``        ``true`` (default) or ``false``.
+``LOGIN_RATE_LIMIT_MAX_ATTEMPTS``   Integer 1..1000. Default 5. Failed
+                                    attempts per client IP + account.
+``LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS`` Integer 1..10000. Default 20. Failed
+                                    attempts per client IP (IPv6: per /64).
+``LOGIN_RATE_LIMIT_ACCOUNT_MAX_ATTEMPTS``
+                                    Integer 1..10000. Default 20. Failed
+                                    attempts per account identifier.
 ``LOGIN_RATE_LIMIT_WINDOW_SECONDS`` Integer 1..86400. Default 300.
+``PASSWORD_HASH_MAX_CONCURRENCY``   Integer 1..64. Default 4. Argon2
+                                    hash/verify operations run at once
+                                    (about 64 MiB of memory each).
 =================================== =========================================
 
 A variable that is unset, empty or only whitespace uses its default (a
@@ -38,8 +48,9 @@ that was supplied: a misplaced secret or a database password must not end
 up in a log or a traceback. Errors raised while parsing ``DATABASE_URL``
 are not chained, because SQLAlchemy's own messages quote the URL.
 
-``LOG_FORMAT`` and the login rate-limit settings are validated now but not
-yet used by the application.
+``LOG_FORMAT`` is validated now but not yet used by the application. The
+login rate-limit settings are applied by ``app.core.rate_limit`` and
+``PASSWORD_HASH_MAX_CONCURRENCY`` by ``app.core.security``.
 """
 
 import re
@@ -96,6 +107,17 @@ MAX_LOGIN_RATE_LIMIT_MAX_ATTEMPTS = 1_000
 DEFAULT_LOGIN_RATE_LIMIT_WINDOW_SECONDS = 300
 MAX_LOGIN_RATE_LIMIT_WINDOW_SECONDS = 86_400  # one day
 
+DEFAULT_LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS = 20
+MAX_LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS = 10_000
+
+DEFAULT_LOGIN_RATE_LIMIT_ACCOUNT_MAX_ATTEMPTS = 20
+MAX_LOGIN_RATE_LIMIT_ACCOUNT_MAX_ATTEMPTS = 10_000
+
+# Argon2id as configured by pwdlib uses 64 MiB per operation, so the
+# default bounds password hashing to about 256 MiB; the maximum to 4 GiB.
+DEFAULT_PASSWORD_HASH_MAX_CONCURRENCY = 4
+MAX_PASSWORD_HASH_MAX_CONCURRENCY = 64
+
 _TRUE_VALUES = frozenset({"true", "1", "yes", "on"})
 _FALSE_VALUES = frozenset({"false", "0", "no", "off"})
 
@@ -123,6 +145,12 @@ class Settings:
     log_format: str
     login_rate_limit_max_attempts: int
     login_rate_limit_window_seconds: int
+    login_rate_limit_enabled: bool = True
+    login_rate_limit_ip_max_attempts: int = DEFAULT_LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS
+    login_rate_limit_account_max_attempts: int = (
+        DEFAULT_LOGIN_RATE_LIMIT_ACCOUNT_MAX_ATTEMPTS
+    )
+    password_hash_max_concurrency: int = DEFAULT_PASSWORD_HASH_MAX_CONCURRENCY
 
     @property
     def is_production(self) -> bool:
@@ -194,6 +222,29 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
             "LOGIN_RATE_LIMIT_WINDOW_SECONDS",
             default=DEFAULT_LOGIN_RATE_LIMIT_WINDOW_SECONDS,
             maximum=MAX_LOGIN_RATE_LIMIT_WINDOW_SECONDS,
+        ),
+        login_rate_limit_enabled=_read_bool(
+            environ,
+            "LOGIN_RATE_LIMIT_ENABLED",
+        )
+        is not False,
+        login_rate_limit_ip_max_attempts=_read_int(
+            environ,
+            "LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS",
+            default=DEFAULT_LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS,
+            maximum=MAX_LOGIN_RATE_LIMIT_IP_MAX_ATTEMPTS,
+        ),
+        login_rate_limit_account_max_attempts=_read_int(
+            environ,
+            "LOGIN_RATE_LIMIT_ACCOUNT_MAX_ATTEMPTS",
+            default=DEFAULT_LOGIN_RATE_LIMIT_ACCOUNT_MAX_ATTEMPTS,
+            maximum=MAX_LOGIN_RATE_LIMIT_ACCOUNT_MAX_ATTEMPTS,
+        ),
+        password_hash_max_concurrency=_read_int(
+            environ,
+            "PASSWORD_HASH_MAX_CONCURRENCY",
+            default=DEFAULT_PASSWORD_HASH_MAX_CONCURRENCY,
+            maximum=MAX_PASSWORD_HASH_MAX_CONCURRENCY,
         ),
     )
 
