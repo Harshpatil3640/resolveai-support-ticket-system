@@ -218,6 +218,151 @@
     font-size: 12px;
 }
 
+/* =========================================
+   AI EXPLANATION (STAFF ONLY)
+========================================= */
+
+.ai-explanation {
+    margin-top: 4px;
+    border: 1px solid #e9edf3;
+    border-radius: 10px;
+    background: #fbfcfe;
+}
+
+.ai-explanation-toggle {
+    padding: 10px 14px;
+    color: #4779e8;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.ai-explanation-toggle:focus-visible {
+    outline: 2px solid #4779e8;
+    outline-offset: 2px;
+    border-radius: 8px;
+}
+
+.ai-explanation-body {
+    padding: 0 14px 12px;
+    font-size: 13px;
+}
+
+.ai-explanation-body:empty {
+    display: none;
+}
+
+.ai-explanation-body p {
+    margin-bottom: 6px;
+}
+
+.ai-explanation-headline {
+    color: #1b2537;
+    font-weight: 700;
+}
+
+.ai-explanation-meta,
+.ai-explanation-compared,
+.ai-explanation-baseline,
+.ai-explanation-total,
+.ai-explanation-empty {
+    color: #718096;
+    font-size: 12px;
+}
+
+.ai-explanation-heading,
+.ai-explanation-column-heading {
+    margin: 10px 0 6px;
+    color: #1b2537;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+.ai-explanation-columns {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+}
+
+.ai-term-list {
+    margin: 0 0 4px;
+    padding: 0;
+    list-style: none;
+}
+
+.ai-term-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 72px 48px;
+    align-items: center;
+    gap: 8px;
+    padding: 2px 0;
+}
+
+.ai-term {
+    overflow-wrap: anywhere;
+    font-family: SFMono-Regular, Consolas, "Liberation Mono", monospace;
+    font-size: 12px;
+}
+
+.ai-term-bar-track {
+    display: block;
+    height: 6px;
+    border-radius: 3px;
+    background: #edf0f5;
+    overflow: hidden;
+}
+
+.ai-term-bar {
+    display: block;
+    height: 100%;
+    border-radius: 3px;
+}
+
+.ai-explanation-supporting .ai-term-bar {
+    background: #2f9e6e;
+}
+
+.ai-explanation-opposing .ai-term-bar {
+    background: #d98a1f;
+}
+
+.ai-term-value {
+    color: #4a5568;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+}
+
+.ai-explanation-note {
+    color: #8a5a00;
+    font-size: 12px;
+}
+
+.ai-explanation-unavailable,
+.ai-explanation-loading {
+    color: #718096;
+}
+
+.ai-explanation-error {
+    color: #c53030;
+}
+
+.ai-explanation-disclaimer {
+    margin: 8px 0 0;
+    color: #8491a5;
+    font-size: 11px;
+    font-style: italic;
+}
+
+@media (min-width: 768px) {
+
+    .ai-explanation-columns {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 20px;
+    }
+
+}
+
 .assignment-controls {
     display: flex;
     flex-wrap: wrap;

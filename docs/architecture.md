@@ -1064,3 +1064,115 @@ accept/correct feedback and a category scheme that covers real tickets
   the benchmark disclaimer.
 - `tests/test_migration_0006.py`: upgrade, downgrade and re-upgrade with
   existing predicted tickets, schema equality, offline SQL.
+
+## 18. AI explanations (Phase 13C)
+
+### 18.1 Components
+
+| Component | Responsibility |
+|---|---|
+| `app/ml/explainer.py` | Structural guard (`is_explainable`), exact decomposition (`explain_text`), term grouping. Pure functions on an estimator it is given; never loads a model, never logs |
+| `CategoryModel.explain` (`app/ml/predictor.py`) | Orchestration on the already-verified in-memory model: availability, structure, stored-prediction check, inference input, failure states |
+| `GET /api/tickets/{ticket_id}/ai-explanation` | Staff-only endpoint (`require_agent_or_admin`), `AIExplanationRead` response |
+| `frontend/js/ai_explanation.js` | Collapsed "Why this suggestion?" panel in the ticket details modal; DOM and `textContent` only |
+
+The structure check runs once, when the model is loaded, and never makes
+predictions unavailable: an unsupported model still predicts, it just
+cannot be explained.
+
+### 18.2 Mathematics
+
+For the TF-IDF vector `x` of the inference text (the same NFKC-normalised,
+2,000-character input used at creation), coefficients `W` (classes ×
+features) and intercepts `b`:
+
+```text
+z = W·x + b                (= decision_function)
+p = softmax(z)             (= predict_proba; the model is multinomial)
+k = argmax p, j = second-highest (ties by class order, as prediction)
+margin = z_k − z_j = Σ_f x_f (W[k,f] − W[j,f]) + (b_k − b_j)
+exp(margin) = p_k / p_j
+```
+
+`explain_text` recomputes `z` from the sparse row and checks it against the
+estimator's `decision_function`, `predict_proba` against the softmax, the
+margin against feature evidence plus baseline, the log-probability ratio
+against the margin, and the term totals against the feature evidence, all
+within 1e-9 (scaled by magnitude). Any failure raises and the endpoint
+answers `explanation_failed`; an unreconciled explanation is never
+returned. The decomposition is valid for any pair of the 11 classes; the
+runner-up is used because it answers "why this category rather than the
+next one".
+
+Because `x` is L2-normalised, contributions are an exact additive
+attribution within the text, not counterfactuals: removing a term changes
+the norm and therefore every other contribution.
+
+### 18.3 Terms
+
+`char_wb` pads each whitespace-separated token and builds its n-grams
+inside it, so the per-token n-grams (from the vectoriser's own analyser)
+must equal the document's; this is checked at run time. A token's
+contribution is `Σ_f contribution_f · count_token(f) / count_document(f)`;
+equal tokens (case-insensitive, as the model lower-cases) are merged into
+one term with an occurrence count. Totals over all terms are computed
+before the five strongest terms per side are selected (ties ordered by
+term). Display terms are at most 50 characters and 56 JSON-encoded bytes
+(cut with "…"), which keeps the response under 2 KB for any input. Raw
+n-grams are not returned.
+
+### 18.4 Stale-prediction protection
+
+Titles and descriptions can be edited after creation and the prediction is
+not recomputed (that would change the record of what the model said). The
+endpoint therefore explains only a prediction it can reproduce: stored
+model version equal to the loaded one (NULL never matches), same category,
+score within 1e-9. Otherwise `prediction_mismatch`, with no contributions.
+Nothing is written.
+
+### 18.5 States, security and cost
+
+| Reason | When |
+|---|---|
+| (none, `available`) | Reproduced and explained, including scores below the threshold |
+| `no_prediction` | No stored prediction |
+| `model_unavailable` | Model not loaded (any `UnavailableReason`) |
+| `unsupported_model` | Loaded model fails the structural guard |
+| `prediction_mismatch` | See 18.4 |
+| `invalid_input` | Stored text gives no model input (empty, NUL) |
+| `explanation_failed` | Inference or a reconciliation check failed (logged: exception type only) |
+
+Access uses the same dependency as ticket history, so customers receive
+`403` before the ticket is looked up. `CustomerTicketRead`, the ticket list
+and retrieve responses are unchanged. Responses contain per-ticket
+aggregates only: never coefficients, vocabulary, the feature matrix or the
+intercept vector. Terms are fragments of text staff can already read; the
+frontend renders them with `textContent`, never in attributes. Neither
+text nor terms are logged.
+
+An explanation costs about 5 ms (about 20 ms for a 2,000-character input)
+in the synchronous route, which runs in the threadpool; the fitted
+estimator is only read, so concurrent requests are safe. No cache is used.
+
+### 18.6 Tests
+
+- `tests/test_category_explanation.py`: decision reconstruction, softmax,
+  not one-vs-rest, margin and ratio identities for the top pair and every
+  pair of classes, term reconciliation, repeated, cased, punctuated and
+  short tokens, shared n-grams, ordering and ties, display limits with full
+  totals, baseline-only text, truncation and partial tokens, structural
+  rejections (stand-in, one-vs-rest, binary, count vectoriser, word/char
+  analysers, shapes, NaN, missing vocabulary, preprocessor, non-softmax
+  probabilities), mismatch cases, log safety; production-model identities
+  when the artifact is provisioned.
+- `tests/test_ticket_ai_explanation_api.py`: access by role, `401`, `404`,
+  `422`, no explanation fields in ticket responses, response reconciliation,
+  low confidence, baseline-only, truncation, HTML in terms, size bound,
+  read-only, every unavailable state, log safety.
+- `tests/test_frontend_ai_explanation.py` with
+  `tests/frontend/ai_explanation_harness.js`: script order, no HTML
+  parsing, staff-only gating; in headless Chrome: lazy loading, loading
+  state, rendering, bar widths, abstention, no-terms and truncation notes,
+  every unavailable message, no duplicate requests, retry, invalid
+  responses, HTML injection, unchanged final category, reset on a new
+  ticket version, stale responses, and stacked columns at phone width.

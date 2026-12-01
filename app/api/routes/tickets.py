@@ -34,10 +34,15 @@ from app.core.config import settings
 from app.core.roles import UserRole
 from app.db.database import get_db
 from app.db.errors import describe_rollback_failure, rollback_failure_of
+from app.ml.explainer import METHOD as EXPLANATION_METHOD
+from app.ml.explainer import ExplanationReason, TermContribution
 from app.ml.predictor import CategoryModel, describe_suggestion
 from app.models import Ticket, User
 from app.schemas.ticket import (
     MAX_DATABASE_INTEGER,
+    AIExplanationCandidate,
+    AIExplanationRead,
+    AIExplanationTerm,
     AISuggestion,
     AssigneeSummary,
     CustomerTicketRead,
@@ -577,6 +582,128 @@ def ticket_history_endpoint(
         TicketEventRead.model_validate(event)
         for event in list_ticket_events(db, ticket_id)
     ]
+
+
+# ---------------------------------------------------------------------------
+# AI explanation (staff only)
+# ---------------------------------------------------------------------------
+
+# Fixed texts; the frontend shows its own fixed texts per reason.
+AI_EXPLANATION_MESSAGES: dict[str | None, str] = {
+    None: (
+        "These terms show how the model ranked the suggested category "
+        "against its next candidate. They do not establish whether the "
+        "prediction is correct."
+    ),
+    ExplanationReason.MODEL_UNAVAILABLE: "AI explanation is currently unavailable.",
+    ExplanationReason.NO_PREDICTION: (
+        "No AI prediction was made for this ticket, so there is nothing to explain."
+    ),
+    # Covers edited text, a legacy (NULL) or older model version, and a
+    # changed category or score: it must not claim the text changed.
+    ExplanationReason.PREDICTION_MISMATCH: (
+        "Explanation unavailable: stored prediction cannot be verified "
+        "against the current model and ticket text."
+    ),
+    ExplanationReason.INVALID_INPUT: (
+        "Explanation unavailable: the ticket text cannot be used by the model."
+    ),
+    ExplanationReason.UNSUPPORTED_MODEL: "AI explanation is currently unavailable.",
+    ExplanationReason.EXPLANATION_FAILED: "AI explanation is currently unavailable.",
+}
+
+
+def _explanation_term(term: TermContribution) -> AIExplanationTerm:
+    return AIExplanationTerm(
+        term=term.term,
+        contribution=term.contribution,
+        occurrences=term.occurrences,
+    )
+
+
+@router.get(
+    "/{ticket_id}/ai-explanation",
+    response_model=AIExplanationRead,
+    summary="Explain a ticket's AI category prediction",
+)
+def ticket_ai_explanation_endpoint(
+    ticket_id: TicketId,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(require_agent_or_admin)],
+    category_model: Annotated[CategoryModel, Depends(get_category_model)],
+) -> AIExplanationRead:
+    """Why the model ranked its top category above the runner-up.
+
+    Staff only. Calculated on demand from the ticket's current text and
+    the verified model; nothing is stored or changed. Returned only when
+    the stored prediction is reproduced exactly (otherwise
+    ``prediction_mismatch``). A low-confidence prediction is explained
+    like any other; ``suggestion_status`` says whether it was suggested.
+    """
+
+    ticket = get_ticket_by_id(db=db, ticket_id=ticket_id)
+
+    if ticket is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=TICKET_NOT_FOUND_DETAIL,
+        )
+
+    min_confidence = settings.ai_category_min_confidence
+    suggestion = describe_suggestion(
+        predicted_category=ticket.predicted_category,
+        score=ticket.prediction_confidence,
+        model_version=ticket.prediction_model_version,
+        min_confidence=min_confidence,
+    )
+
+    outcome = category_model.explain(
+        title=ticket.title,
+        description=ticket.description,
+        predicted_category=ticket.predicted_category,
+        prediction_score=ticket.prediction_confidence,
+        prediction_model_version=ticket.prediction_model_version,
+    )
+
+    common = {
+        "reason": outcome.reason.value if outcome.reason else None,
+        "message": AI_EXPLANATION_MESSAGES[outcome.reason],
+        "model_version": outcome.model_version,
+        "suggestion_status": suggestion["status"],
+        "min_confidence": min_confidence,
+        "calibrated": False,
+        "method": EXPLANATION_METHOD,
+    }
+
+    explanation = outcome.explanation
+
+    if outcome.reason is not None or explanation is None:
+        return AIExplanationRead(status="unavailable", **common)
+
+    return AIExplanationRead(
+        status="available",
+        **common,
+        top_candidate=AIExplanationCandidate(
+            category=explanation.top_category,
+            score=explanation.top_score,
+        ),
+        compared_with=AIExplanationCandidate(
+            category=explanation.runner_up_category,
+            score=explanation.runner_up_score,
+        ),
+        margin=explanation.margin,
+        feature_evidence_total=explanation.feature_evidence_total,
+        baseline_term=explanation.baseline_term,
+        lead_mainly_from=explanation.lead_mainly_from,
+        no_recognised_terms=explanation.no_recognised_terms,
+        supporting_terms=[_explanation_term(term) for term in explanation.supporting_terms],
+        opposing_terms=[_explanation_term(term) for term in explanation.opposing_terms],
+        supporting_total=explanation.supporting_total,
+        opposing_total=explanation.opposing_total,
+        supporting_term_count=explanation.supporting_term_count,
+        opposing_term_count=explanation.opposing_term_count,
+        input_truncated=outcome.input_truncated,
+    )
 
 
 # ---------------------------------------------------------------------------
