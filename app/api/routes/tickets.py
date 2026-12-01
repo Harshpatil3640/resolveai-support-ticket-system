@@ -599,8 +599,11 @@ AI_EXPLANATION_MESSAGES: dict[str | None, str] = {
     ExplanationReason.NO_PREDICTION: (
         "No AI prediction was made for this ticket, so there is nothing to explain."
     ),
+    # Covers edited text, a legacy (NULL) or older model version, and a
+    # changed category or score: it must not claim the text changed.
     ExplanationReason.PREDICTION_MISMATCH: (
-        "Explanation unavailable: ticket text changed since prediction."
+        "Explanation unavailable: stored prediction cannot be verified "
+        "against the current model and ticket text."
     ),
     ExplanationReason.INVALID_INPUT: (
         "Explanation unavailable: the ticket text cannot be used by the model."

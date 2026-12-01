@@ -62,7 +62,10 @@ EXPLANATION_FIELDS = {
     "input_truncated",
 }
 
-MISMATCH_MESSAGE = "Explanation unavailable: ticket text changed since prediction."
+MISMATCH_MESSAGE = (
+    "Explanation unavailable: stored prediction cannot be verified "
+    "against the current model and ticket text."
+)
 
 
 class FixedScoreModel:
@@ -459,8 +462,20 @@ def test_stored_prediction_mismatches(
         setattr(row, field, row.prediction_confidence - 1e-6 if value == "shift" else value)
 
     db_session.commit()
+    before = (row.predicted_category, row.prediction_confidence, row.prediction_model_version)
 
-    _unavailable(_explain(client, ticket["id"], admin_headers).json(), "prediction_mismatch")
+    body = _explain(client, ticket["id"], admin_headers).json()
+
+    # No contributions, and a message that does not claim the text changed
+    # (for a legacy or older-version ticket it did not).
+    _unavailable(body, "prediction_mismatch")
+    assert body["message"] == MISMATCH_MESSAGE
+    assert "changed" not in body["message"]
+
+    db_session.expire_all()
+    row = db_session.get(Ticket, ticket["id"])
+
+    assert (row.predicted_category, row.prediction_confidence, row.prediction_model_version) == before
 
 
 def test_invalid_stored_text_is_invalid_input(

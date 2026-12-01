@@ -25,7 +25,8 @@
         loading: "Loading explanation…",
         loadFailed: "Unable to load the AI explanation.",
         invalid: "The server returned an invalid explanation.",
-        prediction_mismatch: "Explanation unavailable: ticket text changed since prediction.",
+        prediction_mismatch: "Explanation unavailable: stored prediction cannot be verified " +
+            "against the current model and ticket text.",
         model_unavailable: "AI explanation is currently unavailable.",
         unsupported_model: "AI explanation is currently unavailable.",
         explanation_failed: "AI explanation is currently unavailable.",

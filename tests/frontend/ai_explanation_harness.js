@@ -326,7 +326,8 @@
 
         async unavailable_states_use_fixed_messages() {
             const expected = {
-                prediction_mismatch: "Explanation unavailable: ticket text changed since prediction.",
+                prediction_mismatch: "Explanation unavailable: stored prediction cannot be verified " +
+                    "against the current model and ticket text.",
                 model_unavailable: "AI explanation is currently unavailable.",
                 unsupported_model: "AI explanation is currently unavailable.",
                 explanation_failed: "AI explanation is currently unavailable.",
@@ -467,6 +468,20 @@
 
             equal(calls.length, 2, "refetched for the new version");
             equal(body.querySelector(".ai-explanation-headline").textContent, "AI suggestion: PAYMENT", "new content");
+        },
+
+        async mismatch_after_edit_leaves_no_stale_terms() {
+            const { panel, details, body } = setup([available(), unavailable("prediction_mismatch")]);
+
+            await open(details);
+            assert(body.querySelectorAll(".ai-term").length > 0, "terms before the edit");
+
+            panel.setTicket({ ...TICKET, version: 4, updated_at: "2026-11-30T11:00:00" });
+            await open(details);
+
+            equal(body.textContent, MESSAGES.prediction_mismatch, "only the mismatch message");
+            equal(body.querySelectorAll(".ai-term, .ai-term-value, .ai-explanation-columns").length, 0, "no stale terms");
+            assert(!body.textContent.includes("changed"), "does not claim the text changed");
         },
 
         async stale_response_after_ticket_change_is_ignored() {

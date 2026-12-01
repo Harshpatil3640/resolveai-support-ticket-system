@@ -57,6 +57,22 @@ def test_module_sets_no_attribute_from_response_data() -> None:
     assert "dataset.side = side" in source
 
 
+def test_mismatch_message_matches_the_api_and_does_not_claim_an_edit() -> None:
+    from app.api.routes.tickets import AI_EXPLANATION_MESSAGES
+    from app.ml.explainer import ExplanationReason
+
+    # Join the module's "..." + "..." string continuations.
+    source = re.sub(r'"\s*\+\s*"', "", MODULE.read_text(encoding="utf-8"))
+    message = AI_EXPLANATION_MESSAGES[ExplanationReason.PREDICTION_MISMATCH]
+
+    assert message == (
+        "Explanation unavailable: stored prediction cannot be verified "
+        "against the current model and ticket text."
+    )
+    assert f'prediction_mismatch: "{message}"' in source
+    assert "text changed since prediction" not in source
+
+
 def test_tickets_page_shows_the_panel_to_staff_with_a_suggestion_only() -> None:
     source = TICKETS_JS.read_text(encoding="utf-8")
 
@@ -135,6 +151,7 @@ BROWSER_CASES = [
     "html_in_terms_renders_as_text",
     "final_category_and_ticket_are_never_changed",
     "new_ticket_version_resets_the_panel",
+    "mismatch_after_edit_leaves_no_stale_terms",
     "stale_response_after_ticket_change_is_ignored",
     "reset_panel_never_requests",
     "loading_the_script_twice_keeps_one_module",
