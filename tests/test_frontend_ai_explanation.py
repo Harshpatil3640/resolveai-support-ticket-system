@@ -37,7 +37,7 @@ def test_tickets_page_loads_the_module_before_the_page_script() -> None:
     page = TICKETS_HTML.read_text(encoding="utf-8")
     scripts = re.findall(r'<script src="\./js/([a-z_]+\.js)" defer></script>', page)
 
-    assert scripts == ["common.js", "notifications.js", "ai_explanation.js", "tickets.js"]
+    assert scripts == ["common.js", "notifications.js", "ai_explanation.js", "ai_feedback.js", "tickets.js"]
 
 
 def test_module_never_parses_html() -> None:

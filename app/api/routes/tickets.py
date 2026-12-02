@@ -25,6 +25,7 @@ from app.api.dependencies import (
     require_any_role,
 )
 from app.core.audit_logging import (
+    log_ticket_ai_feedback,
     log_ticket_assignment,
     log_ticket_claim,
     log_ticket_deletion,
@@ -36,13 +37,22 @@ from app.db.database import get_db
 from app.db.errors import describe_rollback_failure, rollback_failure_of
 from app.ml.explainer import METHOD as EXPLANATION_METHOD
 from app.ml.explainer import ExplanationReason, TermContribution
-from app.ml.predictor import CategoryModel, describe_suggestion
+from app.ml.predictor import (
+    CategoryModel,
+    describe_eligibility,
+    describe_suggestion,
+    recorded_threshold,
+)
 from app.models import Ticket, User
 from app.schemas.ticket import (
     MAX_DATABASE_INTEGER,
     AIExplanationCandidate,
     AIExplanationRead,
     AIExplanationTerm,
+    AIFeedbackCreate,
+    AIFeedbackRead,
+    AIFeedbackReviewer,
+    AIFeedbackSummary,
     AISuggestion,
     AssigneeSummary,
     CustomerTicketRead,
@@ -76,7 +86,11 @@ from app.services.ticket_service import (
     get_tickets,
 )
 from app.services.ticket_workflow import (
+    AIFeedbackNotReviewableError,
+    AIFeedbackUnavailableError,
     AssigneeNotAssignableError,
+    CurrentReview,
+    InvalidAIFeedbackError,
     InvalidStatusTransitionError,
     InvalidTicketEventError,
     InvalidTicketTextError,
@@ -91,7 +105,12 @@ from app.services.ticket_workflow import (
     change_ticket_status_with_result,
     claim_ticket_with_result,
     edit_ticket_with_result,
+    list_ai_feedback,
     list_ticket_events,
+    load_current_reviews,
+    record_ai_feedback_with_result,
+    resulting_category,
+    same_category,
 )
 
 logger = logging.getLogger(__name__)
@@ -145,6 +164,7 @@ def _ticket_http_error(error: Exception) -> HTTPException:
             TicketNotClaimableError,
             InvalidStatusTransitionError,
             TicketResolvedError,
+            AIFeedbackNotReviewableError,
         ),
     ):
         return HTTPException(status.HTTP_409_CONFLICT, str(error))
@@ -155,9 +175,13 @@ def _ticket_http_error(error: Exception) -> HTTPException:
             AssigneeNotAssignableError,
             InvalidTicketMessageError,
             InvalidTicketTextError,
+            InvalidAIFeedbackError,
         ),
     ):
         return HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(error))
+
+    if isinstance(error, AIFeedbackUnavailableError):
+        return HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(error))
 
     if isinstance(error, InvalidTicketEventError):
         logger.error("A ticket history event was rejected (programming error).")
@@ -230,20 +254,62 @@ def _ticket_owner_scope(user: User) -> int | None:
     return user.id
 
 
-def _ai_suggestion(ticket: Ticket) -> AISuggestion:
-    """The staff-facing suggestion state for a ticket's stored prediction."""
+def _describe_ticket_suggestion(ticket: Ticket) -> dict[str, object]:
+    """The suggestion state of a ticket's stored prediction.
 
-    return AISuggestion(
-        **describe_suggestion(
-            predicted_category=ticket.predicted_category,
-            score=ticket.prediction_confidence,
-            model_version=ticket.prediction_model_version,
-            min_confidence=settings.ai_category_min_confidence,
-        )
+    Against its recorded prediction-time threshold, or the current
+    setting for a historical prediction (none recorded).
+    """
+
+    return describe_suggestion(
+        predicted_category=ticket.predicted_category,
+        score=ticket.prediction_confidence,
+        model_version=ticket.prediction_model_version,
+        min_confidence=settings.ai_category_min_confidence,
+        prediction_min_confidence=ticket.prediction_min_confidence,
     )
 
 
-def _staff_read(ticket: Ticket) -> StaffTicketRead:
+def _ai_suggestion(ticket: Ticket) -> AISuggestion:
+    """The staff-facing suggestion state for a ticket's stored prediction."""
+
+    return AISuggestion(**_describe_ticket_suggestion(ticket))
+
+
+def _ai_feedback_summary(
+    ticket: Ticket,
+    review: CurrentReview | None,
+) -> AIFeedbackSummary | None:
+    """The ticket's current (latest) AI review, or None if never reviewed.
+
+    ``category_differs_from_review`` compares the ticket's current final
+    category with the category that review resulted in (ignoring case and
+    surrounding whitespace). It says nothing about when or how the
+    category changed.
+    """
+
+    if review is None:
+        return None
+
+    feedback = review.feedback
+    result = resulting_category(feedback)
+
+    return AIFeedbackSummary(
+        decision=feedback.decision,
+        resulting_category=result,
+        corrected_category=feedback.corrected_category,
+        reviewer=AIFeedbackReviewer.model_validate(feedback.reviewer),
+        reviewed_at=feedback.created_at,
+        review_count=review.review_count,
+        prediction_check=feedback.prediction_check,
+        category_differs_from_review=not same_category(ticket.category, result),
+    )
+
+
+def _staff_read(ticket: Ticket, review: CurrentReview | None) -> StaffTicketRead:
+    """A staff response. ``review`` is the ticket's current AI review
+    (``load_current_reviews``), passed in so a list loads them all at once."""
+
     assignee = ticket.assignee
 
     return StaffTicketRead(
@@ -251,7 +317,15 @@ def _staff_read(ticket: Ticket) -> StaffTicketRead:
         predicted_category=ticket.predicted_category,
         prediction_confidence=ticket.prediction_confidence,
         prediction_model_version=ticket.prediction_model_version,
+        # An untrusted stored value is reported as unknown, as everywhere.
+        prediction_min_confidence=recorded_threshold(ticket.prediction_min_confidence),
         ai_suggestion=_ai_suggestion(ticket),
+        ai_eligibility=describe_eligibility(
+            predicted_category=ticket.predicted_category,
+            score=ticket.prediction_confidence,
+            prediction_min_confidence=ticket.prediction_min_confidence,
+        ),
+        ai_feedback=_ai_feedback_summary(ticket, review),
         is_assigned=ticket.assigned_to_user_id is not None,
         assigned_to_user_id=ticket.assigned_to_user_id,
         assignee=None if assignee is None else AssigneeSummary.model_validate(assignee),
@@ -267,13 +341,30 @@ def _customer_read(ticket: Ticket) -> CustomerTicketRead:
     )
 
 
+def _staff_reads(db: Session, tickets: list[Ticket]) -> list[StaffTicketRead]:
+    """Staff responses for several tickets: their current AI reviews are
+    loaded with one query for the whole list (never one per ticket)."""
+
+    reviews = load_current_reviews(db, [ticket.id for ticket in tickets])
+
+    return [_staff_read(ticket, reviews.get(ticket.id)) for ticket in tickets]
+
+
+def _staff_read_one(db: Session, ticket: Ticket) -> StaffTicketRead:
+    return _staff_reads(db, [ticket])[0]
+
+
 def _ticket_response(
+    db: Session,
     ticket: Ticket,
     user: User,
 ) -> StaffTicketRead | CustomerTicketRead:
-    """The response model for ``user``'s role (fails closed to customer)."""
+    """The response model for ``user``'s role (fails closed to customer).
 
-    return _staff_read(ticket) if _is_staff(user) else _customer_read(ticket)
+    Customers' responses never load or contain AI review data.
+    """
+
+    return _staff_read_one(db, ticket) if _is_staff(user) else _customer_read(ticket)
 
 
 def _log_status_change(
@@ -324,8 +415,11 @@ def create_ticket_endpoint(
     The model sees the title and description (normalised, at most 2,000
     characters; the stored ticket is unchanged). Its raw top category,
     score and model version are stored apart from the final ``category``,
-    which the model never sets. An unavailable or failing model never
-    prevents ticket creation: the prediction fields stay empty.
+    which the model never sets. The suggestion threshold in force is
+    stored with the prediction (``prediction_min_confidence``), so whether
+    it was a suggestion never changes with the setting. An unavailable or
+    failing model never prevents ticket creation: the prediction fields
+    and the threshold stay empty.
 
     The ticket and its ``created`` history event are saved together.
     """
@@ -335,13 +429,16 @@ def create_ticket_endpoint(
         description=ticket_data.description,
     )
 
+    # Read once: the logged outcome and the stored threshold always agree.
+    min_confidence = settings.ai_category_min_confidence
+
     if prediction is not None:
         # Model version and outcome only: never the ticket text.
         logger.info(
             "AI category prediction recorded (model %s, %s).",
             prediction.model_version,
             "suggestion"
-            if prediction.score >= settings.ai_category_min_confidence
+            if prediction.score >= min_confidence
             else "below the suggestion threshold",
         )
 
@@ -352,9 +449,10 @@ def create_ticket_endpoint(
         predicted_category=prediction.category if prediction else None,
         prediction_confidence=prediction.score if prediction else None,
         prediction_model_version=prediction.model_version if prediction else None,
+        prediction_min_confidence=min_confidence if prediction else None,
     )
 
-    return _ticket_response(ticket, current_user)
+    return _ticket_response(db, ticket, current_user)
 
 
 @router.get(
@@ -439,7 +537,10 @@ def list_tickets_endpoint(
 
     response.headers["X-Total-Count"] = str(total)
 
-    return [_ticket_response(ticket, current_user) for ticket in tickets]
+    if _is_staff(current_user):
+        return _staff_reads(db, tickets)
+
+    return [_customer_read(ticket) for ticket in tickets]
 
 
 @router.get(
@@ -470,7 +571,7 @@ def retrieve_ticket_endpoint(
             detail=TICKET_NOT_FOUND_DETAIL,
         )
 
-    return _ticket_response(ticket, current_user)
+    return _ticket_response(db, ticket, current_user)
 
 
 @router.patch(
@@ -510,7 +611,7 @@ def update_ticket_endpoint(
     # Committed. A status change made here is audited like /status.
     _log_status_change(result, actor_id=actor_id, ticket_id=ticket_id)
 
-    return _staff_read(result.ticket)
+    return _staff_read_one(db, result.ticket)
 
 
 @router.delete(
@@ -649,13 +750,9 @@ def ticket_ai_explanation_endpoint(
             detail=TICKET_NOT_FOUND_DETAIL,
         )
 
-    min_confidence = settings.ai_category_min_confidence
-    suggestion = describe_suggestion(
-        predicted_category=ticket.predicted_category,
-        score=ticket.prediction_confidence,
-        model_version=ticket.prediction_model_version,
-        min_confidence=min_confidence,
-    )
+    # The same suggestion state and threshold as the ticket's ai_suggestion.
+    suggestion = _describe_ticket_suggestion(ticket)
+    min_confidence = suggestion["min_confidence"]
 
     outcome = category_model.explain(
         title=ticket.title,
@@ -707,6 +804,97 @@ def ticket_ai_explanation_endpoint(
 
 
 # ---------------------------------------------------------------------------
+# AI suggestion reviews (staff only)
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/{ticket_id}/ai-feedback",
+    response_model=StaffTicketRead,
+    summary="Accept or correct a ticket's AI category suggestion",
+)
+def record_ai_feedback_endpoint(
+    ticket_id: TicketId,
+    feedback: AIFeedbackCreate,
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_agent_or_admin)],
+    category_model: Annotated[CategoryModel, Depends(get_category_model)],
+) -> StaffTicketRead:
+    """Record an explicit staff decision about the AI suggestion.
+
+    ``accepted`` sets the final category to the suggestion; ``corrected``
+    sets it to ``corrected_category``. Administrators may review any
+    ticket, agents only tickets assigned to them. The ticket must have a
+    suggestion to review (409 otherwise) and ``expected_version`` must be
+    current (409 otherwise). Repeating the current review returns the
+    ticket unchanged. The original prediction is never changed.
+    """
+
+    actor_id = current_user.id
+
+    result = record_ai_feedback_with_result(
+        db,
+        actor_id=actor_id,
+        ticket_id=ticket_id,
+        decision=feedback.decision,
+        corrected_category=feedback.corrected_category,
+        expected_version=feedback.expected_version,
+        category_model=category_model,
+        current_min_confidence=settings.ai_category_min_confidence,
+    )
+
+    # Committed. An identical repeat wrote nothing and is not audited.
+    if result.changed:
+        log_ticket_ai_feedback(
+            actor_id=actor_id,
+            ticket_id=ticket_id,
+            decision=feedback.decision,
+            model_version=result.feedback.prediction_model_version,
+        )
+
+    return _staff_read_one(db, result.ticket)
+
+
+@router.get(
+    "/{ticket_id}/ai-feedback",
+    response_model=list[AIFeedbackRead],
+    summary="List a ticket's AI suggestion reviews",
+)
+def list_ai_feedback_endpoint(
+    ticket_id: TicketId,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(require_agent_or_admin)],
+) -> list[AIFeedbackRead]:
+    """Every review of the ticket's AI suggestion, newest first (the first
+    is the current one). Staff only; reviewers are given by ID and name."""
+
+    if get_ticket_by_id(db=db, ticket_id=ticket_id) is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=TICKET_NOT_FOUND_DETAIL,
+        )
+
+    return [
+        AIFeedbackRead(
+            id=review.id,
+            decision=review.decision,
+            resulting_category=resulting_category(review),
+            corrected_category=review.corrected_category,
+            corrected_to_model_label=review.corrected_to_model_label,
+            predicted_category=review.predicted_category,
+            prediction_confidence=review.prediction_confidence,
+            prediction_model_version=review.prediction_model_version,
+            prediction_min_confidence=review.prediction_min_confidence,
+            review_min_confidence=review.review_min_confidence,
+            prediction_check=review.prediction_check,
+            reviewer=AIFeedbackReviewer.model_validate(review.reviewer),
+            created_at=review.created_at,
+        )
+        for review in list_ai_feedback(db, ticket_id)
+    ]
+
+
+# ---------------------------------------------------------------------------
 # Workflow: assignment, claiming and status
 # ---------------------------------------------------------------------------
 
@@ -748,7 +936,7 @@ def assign_ticket_endpoint(
             new_assignee_id=result.new_assignee_id,
         )
 
-    return _staff_read(result.ticket)
+    return _staff_read_one(db, result.ticket)
 
 
 @router.post(
@@ -780,7 +968,7 @@ def claim_ticket_endpoint(
         assignee_id=result.assignee_id,
     )
 
-    return _staff_read(result.ticket)
+    return _staff_read_one(db, result.ticket)
 
 
 @router.patch(
@@ -812,7 +1000,7 @@ def change_ticket_status_endpoint(
     # Committed.
     _log_status_change(result, actor_id=actor_id, ticket_id=ticket_id)
 
-    return _staff_read(result.ticket)
+    return _staff_read_one(db, result.ticket)
 
 
 # ---------------------------------------------------------------------------

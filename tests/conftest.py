@@ -119,6 +119,23 @@ class FakeCategoryModel:
         self.calls.append({"title": title, "description": description})
         return self.prediction
 
+    # AI reviews (Phase 13D). ``check_status`` is what check_prediction
+    # reports; ``labels`` are the model's category labels.
+    check_status = "matched_current_model"
+
+    labels: tuple[str, ...] = (
+        "ACCOUNT", "CANCEL", "CONTACT", "DELIVERY", "FEEDBACK", "INVOICE",
+        "ORDER", "PAYMENT", "REFUND", "SHIPPING", "SUBSCRIPTION",
+    )
+
+    def check_prediction(self, **_: object) -> Any:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(status=self.check_status)
+
+    def supported_labels(self) -> tuple[str, ...]:
+        return self.labels
+
 
 @pytest.fixture
 def fake_category_model() -> Callable[..., FakeCategoryModel]:

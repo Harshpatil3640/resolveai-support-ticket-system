@@ -42,13 +42,13 @@ Errors carry fixed messages only: never submitted values, names, emails,
 SQL or driver text.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TypeVar
 
-from sqlalchemy import Select, select
-from sqlalchemy.orm import Session
+from sqlalchemy import Select, func, select, update
+from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy.orm.exc import StaleDataError
 
 from app.core.roles import UserRole
@@ -58,7 +58,12 @@ from app.db.errors import (
     roll_back_keeping_primary,
     rollback_failure_of,
 )
-from app.models import Ticket, TicketEvent, User
+from app.models import Ticket, TicketAIFeedback, TicketEvent, User
+from app.models.ticket_ai_feedback import (
+    AI_FEEDBACK_ACCEPTED,
+    AI_FEEDBACK_CORRECTED,
+    AI_FEEDBACK_DECISIONS,
+)
 from app.services.user_locking import lock_active_administrator_ids
 
 
@@ -1017,6 +1022,438 @@ def edit_ticket_with_result(
         )
 
     return _run_change(db, change)
+
+
+# ---------------------------------------------------------------------------
+# AI suggestion reviews (Phase 13D)
+# ---------------------------------------------------------------------------
+
+# Longest final category, as TicketUpdate.category and tickets.category.
+MAX_CATEGORY_LENGTH = 100
+
+
+class AIFeedbackNotReviewableError(TicketWorkflowError):
+    """The ticket has no AI suggestion that staff can accept or correct.
+
+    No prediction, a prediction below its recorded threshold, or a
+    historical prediction not currently shown as a suggestion.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("This ticket has no AI suggestion to review.")
+
+
+class InvalidAIFeedbackError(TicketWorkflowError, ValueError):
+    """The review request itself is invalid (fixed messages only)."""
+
+
+class AIFeedbackUnavailableError(TicketWorkflowError):
+    """The model's labels cannot be read, so a correction cannot be classified.
+
+    Only possible when neither the model nor its manifest can be read;
+    nothing is written.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("AI review is currently unavailable.")
+
+
+@dataclass(frozen=True)
+class AIFeedbackResult:
+    """Outcome of an AI suggestion review.
+
+    ``feedback`` is the ticket's current review: the new row, or for an
+    identical repeat (``changed`` False) the existing one. Captured inside
+    the transaction, so the caller's audit log needs no further read.
+    """
+
+    ticket: Ticket
+    feedback: TicketAIFeedback
+    changed: bool
+    resulting_category: str
+
+
+def resulting_category(feedback: TicketAIFeedback) -> str:
+    """The final category a review set: the prediction, or the correction."""
+
+    if feedback.decision == AI_FEEDBACK_CORRECTED:
+        return feedback.corrected_category
+
+    return feedback.predicted_category
+
+
+def _category_key(value: str) -> str:
+    """Comparison key for categories: surrounding whitespace removed, then
+    case-folded. Used both to reject a "correction" equal to the
+    prediction and to decide ``corrected_to_model_label``."""
+
+    return value.strip().casefold()
+
+
+def _clean_review_request(decision: object, corrected_category: object) -> str | None:
+    """Validate the request before any database work; the cleaned category.
+
+    The category follows the ticket category rules: surrounding whitespace
+    is removed (as the API's request schemas do), then 1 to 100
+    characters, no NUL character. Case and inner text are kept as given.
+    """
+
+    if decision not in AI_FEEDBACK_DECISIONS:
+        raise InvalidAIFeedbackError("Decision must be 'accepted' or 'corrected'.")
+
+    if decision == AI_FEEDBACK_ACCEPTED:
+        if corrected_category is not None:
+            raise InvalidAIFeedbackError(
+                "An accepted suggestion takes no corrected category."
+            )
+        return None
+
+    if not isinstance(corrected_category, str):
+        raise InvalidAIFeedbackError("A correction requires a category.")
+
+    if "\x00" in corrected_category:
+        raise InvalidTicketTextError()
+
+    cleaned = corrected_category.strip()
+
+    if not cleaned:
+        raise InvalidAIFeedbackError("A correction requires a category.")
+
+    if len(cleaned) > MAX_CATEGORY_LENGTH:
+        raise InvalidAIFeedbackError("Category must contain at most 100 characters.")
+
+    return cleaned
+
+
+def _stored_version(db: Session, ticket_id: int) -> int | None:
+    """The ticket's version as stored now (bypasses the session's copy)."""
+
+    return db.execute(
+        select(Ticket.__table__.c.version).where(Ticket.__table__.c.id == ticket_id)
+    ).scalar_one_or_none()
+
+
+def _current_feedback(db: Session, ticket_id: int) -> TicketAIFeedback | None:
+    """The ticket's current review: its feedback row with the highest id."""
+
+    return db.scalars(
+        select(TicketAIFeedback)
+        .where(TicketAIFeedback.ticket_id == ticket_id)
+        .order_by(TicketAIFeedback.id.desc())
+        .limit(1)
+    ).first()
+
+
+def _check_stored_prediction(category_model: object, ticket: Ticket) -> str:
+    """``CategoryModel.check_prediction`` for the ticket's stored prediction.
+
+    Its status is stored as returned. A check that raises (it is designed
+    never to) is recorded as ``check_failed``: it could not be checked.
+    """
+
+    from app.ml.predictor import PredictionCheckStatus
+
+    try:
+        check = category_model.check_prediction(
+            title=ticket.title,
+            description=ticket.description,
+            predicted_category=ticket.predicted_category,
+            prediction_score=ticket.prediction_confidence,
+            prediction_model_version=ticket.prediction_model_version,
+        )
+        return PredictionCheckStatus(check.status).value
+    except Exception:
+        return PredictionCheckStatus.CHECK_FAILED.value
+
+
+def record_ai_feedback_with_result(
+    db: Session,
+    *,
+    actor_id: int,
+    ticket_id: int,
+    decision: str,
+    corrected_category: str | None,
+    expected_version: int,
+    category_model: object,
+    current_min_confidence: float,
+) -> AIFeedbackResult:
+    """Record a staff member's acceptance or correction of the AI suggestion.
+
+    Before any database work: ``expected_version`` is an integer, the
+    decision is ``accepted`` (no category) or ``corrected`` (a valid
+    category, see ``_clean_review_request``), and the current threshold
+    is a number from 0 to 1.
+
+    Then, inside the serialised transaction (``BEGIN IMMEDIATE`` on
+    SQLite), in order: the actor exists and is active; the ticket exists;
+    the actor may manage it (an active administrator, or the agent it is
+    assigned to); ``expected_version`` matches (otherwise
+    ``TicketVersionConflictError``); the ticket is reviewable
+    (``describe_eligibility`` plus ``is_review_eligible``: a ``suggested``
+    prediction, or a ``historical`` one currently shown as a suggestion);
+    a correction differs from the prediction (case and surrounding
+    whitespace ignored). An identical repeat of the current review (same
+    decision and resulting category) then returns it unchanged: nothing
+    is written and the version stays the same, after the stored version
+    is read again to confirm the review was not committed by a concurrent
+    request after this one read the ticket (then the request is stale:
+    ``TicketVersionConflictError``).
+
+    Otherwise the stored prediction is checked
+    (``CategoryModel.check_prediction``) and one conditional UPDATE sets
+    the final category and increments the version exactly once::
+
+        UPDATE tickets SET category = ..., version = version + 1, ...
+        WHERE id = :id AND version = :expected_version
+
+    It must change exactly one row, otherwise ``TicketVersionConflictError``
+    (the ticket changed). This holds even where the serialised lock is
+    absent, and even when accepting leaves the category unchanged (the
+    ORM's own version check runs only when a column changes). Only then is
+    the feedback row inserted; everything commits together, and any
+    failure rolls everything back. The prediction fields and the recorded
+    prediction-time threshold are never written.
+
+    ``category_model`` is the application's verified ``CategoryModel``;
+    ``current_min_confidence`` is the current ``AI_CATEGORY_MIN_CONFIDENCE``
+    (stored as the review-time threshold, and used for historical
+    predictions only).
+
+    A locked database (``sqlalchemy.exc.OperationalError``) is re-raised
+    as it is, never reported as a version conflict.
+
+    Raises:
+        InvalidAIFeedbackError, InvalidTicketTextError, TypeError,
+        ValueError, TicketPermissionError, TicketNotFoundError,
+        TicketVersionConflictError, AIFeedbackNotReviewableError,
+        AIFeedbackUnavailableError, sqlalchemy.exc.SQLAlchemyError.
+    """
+
+    # Imported here: the predictor loads scikit-learn, which the
+    # provisioning scripts that use this module do not need.
+    from app.ml.predictor import (
+        AI_ELIGIBILITY_HISTORICAL,
+        describe_eligibility,
+        describe_suggestion,
+        is_review_eligible,
+        recorded_threshold,
+    )
+
+    _check_expected_version(expected_version)
+    cleaned_category = _clean_review_request(decision, corrected_category)
+
+    if recorded_threshold(current_min_confidence) is None:
+        raise ValueError("The current threshold must be a number from 0 to 1.")
+
+    def change() -> AIFeedbackResult:
+        state = _lock_for_ticket_change(
+            db,
+            ticket_id=ticket_id,
+            user_ids=(actor_id,),
+        )
+        actor = state.users[actor_id]
+
+        if actor is None or not actor.is_active:
+            raise TicketPermissionError()
+
+        ticket = state.ticket
+
+        if ticket is None:
+            raise TicketNotFoundError()
+
+        if not can_manage_ticket(actor, ticket):
+            raise TicketPermissionError()
+
+        _require_version(ticket, expected_version)
+
+        eligibility = describe_eligibility(
+            predicted_category=ticket.predicted_category,
+            score=ticket.prediction_confidence,
+            prediction_min_confidence=ticket.prediction_min_confidence,
+        )
+        suggestion = describe_suggestion(
+            predicted_category=ticket.predicted_category,
+            score=ticket.prediction_confidence,
+            model_version=ticket.prediction_model_version,
+            min_confidence=current_min_confidence,
+            prediction_min_confidence=ticket.prediction_min_confidence,
+        )
+
+        if not is_review_eligible(eligibility=eligibility, suggestion_status=suggestion["status"]):
+            raise AIFeedbackNotReviewableError()
+
+        predicted = ticket.predicted_category
+
+        if cleaned_category is not None and _category_key(cleaned_category) == _category_key(predicted):
+            raise InvalidAIFeedbackError(
+                "A correction must differ from the AI suggestion. Accept it instead."
+            )
+
+        new_category = predicted if cleaned_category is None else cleaned_category
+        current = _current_feedback(db, ticket.id)
+
+        if (
+            current is not None
+            and current.decision == decision
+            and resulting_category(current) == new_category
+        ):
+            # A review is only ever committed together with a version
+            # increment. If the version is still the expected one when read
+            # again AFTER the review was read, that review already existed
+            # at the expected version: a true repeat. Otherwise the caller
+            # is stale (possible only where the serialised lock is absent).
+            if _stored_version(db, ticket.id) != expected_version:
+                raise TicketVersionConflictError()
+
+            return AIFeedbackResult(
+                ticket=ticket,
+                feedback=current,
+                changed=False,
+                resulting_category=new_category,
+            )
+
+        corrected_to_model_label = None
+
+        if cleaned_category is not None:
+            labels = category_model.supported_labels()
+
+            if not labels:
+                raise AIFeedbackUnavailableError()
+
+            corrected_to_model_label = _category_key(cleaned_category) in {
+                _category_key(label) for label in labels
+            }
+
+        prediction_check = _check_stored_prediction(category_model, ticket)
+        now = _now()
+
+        # The explicit, atomic version check (see the docstring).
+        updated = db.execute(
+            update(Ticket.__table__)
+            .where(
+                Ticket.__table__.c.id == ticket.id,
+                Ticket.__table__.c.version == expected_version,
+            )
+            .values(
+                category=new_category,
+                version=Ticket.__table__.c.version + 1,
+                updated_at=now,
+            )
+        )
+
+        if updated.rowcount != 1:
+            raise TicketVersionConflictError()
+
+        # The session's copy now reflects the UPDATE.
+        db.refresh(ticket)
+
+        feedback = TicketAIFeedback(
+            ticket_id=ticket.id,
+            reviewer_user_id=actor_id,
+            decision=decision,
+            corrected_category=cleaned_category,
+            corrected_to_model_label=corrected_to_model_label,
+            predicted_category=predicted,
+            prediction_confidence=ticket.prediction_confidence,
+            prediction_model_version=ticket.prediction_model_version,
+            prediction_min_confidence=(
+                None
+                if eligibility == AI_ELIGIBILITY_HISTORICAL
+                else ticket.prediction_min_confidence
+            ),
+            review_min_confidence=current_min_confidence,
+            prediction_check=prediction_check,
+            created_at=now,
+        )
+        db.add(feedback)
+        db.flush()
+
+        return AIFeedbackResult(
+            ticket=ticket,
+            feedback=feedback,
+            changed=True,
+            resulting_category=new_category,
+        )
+
+    return _run_change(db, change)
+
+
+def same_category(first: str | None, second: str | None) -> bool:
+    """Whether two categories are the same, ignoring case and surrounding
+    whitespace (the comparison used throughout AI reviews). A missing
+    category matches only another missing one."""
+
+    if first is None or second is None:
+        return first is None and second is None
+
+    return _category_key(first) == _category_key(second)
+
+
+@dataclass(frozen=True)
+class CurrentReview:
+    """A ticket's current AI review (its latest) and how many it has."""
+
+    feedback: TicketAIFeedback
+    review_count: int
+
+
+def load_current_reviews(db: Session, ticket_ids: Collection[int]) -> dict[int, CurrentReview]:
+    """The current review of each ticket that has one, by ticket ID.
+
+    One query for any number of tickets: each ticket's latest review (by
+    highest id) with its reviewer, and its review count. Full histories
+    are not loaded. No query at all for an empty collection.
+    """
+
+    ids = {ticket_id for ticket_id in ticket_ids if ticket_id is not None}
+
+    if not ids:
+        return {}
+
+    latest = (
+        select(
+            TicketAIFeedback.ticket_id.label("ticket_id"),
+            func.max(TicketAIFeedback.id).label("latest_id"),
+            func.count(TicketAIFeedback.id).label("review_count"),
+        )
+        .where(TicketAIFeedback.ticket_id.in_(ids))
+        .group_by(TicketAIFeedback.ticket_id)
+        .subquery()
+    )
+    rows = db.execute(
+        select(TicketAIFeedback, latest.c.review_count)
+        .join(latest, TicketAIFeedback.id == latest.c.latest_id)
+        .options(joinedload(TicketAIFeedback.reviewer))
+    ).all()
+
+    return {
+        feedback.ticket_id: CurrentReview(feedback=feedback, review_count=count)
+        for feedback, count in rows
+    }
+
+
+def record_ai_feedback(db: Session, **arguments) -> Ticket:
+    """Record an AI suggestion review; see ``record_ai_feedback_with_result``."""
+
+    return record_ai_feedback_with_result(db, **arguments).ticket
+
+
+def list_ai_feedback(db: Session, ticket_id: int) -> list[TicketAIFeedback]:
+    """A ticket's AI reviews, newest first (the first is the current one).
+
+    Reviewers are loaded with one extra query for the whole list (never
+    one per review). A missing ticket has none. Whether the caller may
+    read the ticket is checked by the caller.
+    """
+
+    return list(
+        db.scalars(
+            select(TicketAIFeedback)
+            .where(TicketAIFeedback.ticket_id == ticket_id)
+            .order_by(TicketAIFeedback.id.desc())
+            .options(selectinload(TicketAIFeedback.reviewer))
+        )
+    )
 
 
 # ---------------------------------------------------------------------------

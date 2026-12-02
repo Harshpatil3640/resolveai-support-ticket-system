@@ -358,6 +358,108 @@
 }
 
 /* =========================================
+   AI FEEDBACK (AGENT REVIEWS)
+========================================= */
+
+.ai-feedback-analytics {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    min-width: 0;
+}
+
+.ai-feedback-filter {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+}
+
+.ai-feedback-filter .form-label {
+    margin: 0;
+    font-weight: 600;
+}
+
+.ai-feedback-filter .form-select {
+    width: auto;
+    min-width: 220px;
+    max-width: 100%;
+}
+
+.ai-feedback-analytics-status {
+    margin: 0;
+    color: #6b778c;
+    font-size: 13px;
+}
+
+.ai-feedback-analytics-status:empty {
+    display: none;
+}
+
+.ai-feedback-analytics-error {
+    color: #b42318;
+}
+
+.ai-feedback-analytics-content {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    min-width: 0;
+}
+
+.ai-feedback-analytics-content[aria-busy="true"] {
+    opacity: 0.6;
+}
+
+.ai-feedback-totals {
+    margin: 0;
+    color: #48566c;
+    font-size: 13px;
+}
+
+.ai-feedback-cohorts {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 20px;
+}
+
+.ai-feedback-analytics .table-responsive {
+    max-width: 100%;
+    overflow-x: auto;
+}
+
+/* Measure tables wrap; the wide breakdown tables scroll instead. */
+.ai-feedback-measures {
+    width: 100%;
+    white-space: normal;
+}
+
+.ai-feedback-measures th[scope="row"] {
+    color: #26364d;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.ai-feedback-row-note {
+    display: block;
+    color: #8490a3;
+    font-size: 12px;
+}
+
+.ai-feedback-analytics td,
+.ai-feedback-analytics th {
+    overflow-wrap: anywhere;
+}
+
+@media (max-width: 991.98px) {
+
+    .ai-feedback-cohorts {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+}
+
+/* =========================================
    RESPONSIVE DESIGN
 ========================================= */
 

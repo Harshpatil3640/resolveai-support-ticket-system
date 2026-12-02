@@ -19,6 +19,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
 
 if TYPE_CHECKING:
+    from app.models.ticket_ai_feedback import TicketAIFeedback
     from app.models.ticket_event import TicketEvent
     from app.models.ticket_message import TicketMessage
     from app.models.user import User
@@ -155,6 +156,19 @@ class Ticket(Base):
         nullable=True,
     )
 
+    # The suggestion threshold (AI_CATEGORY_MIN_CONFIDENCE) in force when
+    # the prediction was stored, so whether the prediction was a
+    # suggestion never changes with the setting. Set once, at creation,
+    # together with a prediction; NULL when no prediction was made and for
+    # predictions stored before migration 0007 (never backfilled: the
+    # threshold of those historical predictions is unknown). Never
+    # editable. No CHECK constraint: adding one would rebuild the table;
+    # the validated setting and the service keep it within 0..1.
+    prediction_min_confidence: Mapped[float | None] = mapped_column(
+        Float,
+        nullable=True,
+    )
+
     # Many tickets belong to one user. Two foreign keys now reference
     # users, so each relationship names the column it uses.
     creator: Mapped[User] = relationship(
@@ -186,4 +200,14 @@ class Ticket(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
         order_by="TicketMessage.id",
+    )
+
+    # Explicit staff reviews of the AI suggestion, oldest first (the last
+    # is the current review). Append-only; deleted with the ticket exactly
+    # like its events (ON DELETE CASCADE plus passive_deletes).
+    ai_feedback: Mapped[list[TicketAIFeedback]] = relationship(
+        back_populates="ticket",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="TicketAIFeedback.id",
     )

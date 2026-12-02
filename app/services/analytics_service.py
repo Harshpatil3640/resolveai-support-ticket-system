@@ -90,13 +90,26 @@ def get_ai_prediction_distribution(
     """Count tickets by AI suggestion, as staff see it.
 
     A ticket counts under its suggested category only when its score
-    reaches ``min_confidence`` (default: ``AI_CATEGORY_MIN_CONFIDENCE``);
-    a lower or missing score counts as "No confident suggestion", and a
-    ticket without a prediction as "Unavailable".
+    reaches its threshold: the threshold recorded when its prediction was
+    made (``prediction_min_confidence``), or for a historical prediction
+    ``min_confidence`` (default: the current ``AI_CATEGORY_MIN_CONFIDENCE``),
+    exactly as ``app.ml.predictor.describe_suggestion``. A lower or missing
+    score counts as "No confident suggestion", and a ticket without a
+    prediction as "Unavailable".
     """
 
     if min_confidence is None:
         min_confidence = settings.ai_category_min_confidence
+
+    # A recorded threshold outside 0..1 is not trusted (as
+    # app.ml.predictor.recorded_threshold); SQLite stores NaN as NULL.
+    threshold = case(
+        (
+            Ticket.prediction_min_confidence.between(0.0, 1.0),
+            Ticket.prediction_min_confidence,
+        ),
+        else_=literal(min_confidence),
+    )
 
     prediction_expression = case(
         (
@@ -105,7 +118,7 @@ def get_ai_prediction_distribution(
         ),
         (
             Ticket.prediction_confidence.is_(None)
-            | (Ticket.prediction_confidence < min_confidence),
+            | (Ticket.prediction_confidence < threshold),
             literal(AI_NO_CONFIDENT_SUGGESTION_LABEL),
         ),
         else_=Ticket.predicted_category,

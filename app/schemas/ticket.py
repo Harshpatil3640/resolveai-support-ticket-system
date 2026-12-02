@@ -339,6 +339,13 @@ class StaffTicketRead(TicketRead):
     are the model's raw top label and score, kept even when they are too
     low to be suggested; ``ai_suggestion`` is what staff are shown. None
     of them is the final category (``category``).
+
+    AI reviews (Phase 13D): ``prediction_min_confidence`` is the
+    suggestion threshold recorded when the prediction was made (null: no
+    prediction, or a historical prediction whose threshold is unknown);
+    ``ai_eligibility`` says from that stored data alone whether the
+    prediction was a suggestion; ``ai_feedback`` is the current (latest)
+    staff review of it, or null if it has never been reviewed.
     """
 
     predicted_category: str | None
@@ -347,7 +354,13 @@ class StaffTicketRead(TicketRead):
 
     prediction_model_version: str | None
 
+    prediction_min_confidence: float | None
+
     ai_suggestion: AISuggestion
+
+    ai_eligibility: "AIEligibility"
+
+    ai_feedback: "AIFeedbackSummary | None"
 
     is_assigned: bool
 
@@ -388,6 +401,192 @@ class TicketEventRead(BaseModel):
     reason: str | None
 
     created_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# AI suggestion reviews (Phase 13D)
+# ---------------------------------------------------------------------------
+
+# Equal to app.models.ticket_ai_feedback.AI_FEEDBACK_DECISIONS.
+AIFeedbackDecision = Literal["accepted", "corrected"]
+
+# Equal to app.models.ticket_ai_feedback.PREDICTION_CHECK_STATUSES.
+PredictionCheckValue = Literal[
+    "matched_current_model",
+    "different_current_prediction",
+    "model_version_unknown",
+    "model_version_different",
+    "model_unavailable",
+    "check_failed",
+]
+
+# Equal to app.ml.predictor.AI_ELIGIBILITIES.
+AIEligibility = Literal["no_prediction", "suggested", "below_threshold", "historical"]
+
+# Longest final category (TicketUpdate.category, tickets.category).
+MAX_CATEGORY_LENGTH = 100
+
+UnitInterval = Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]
+
+
+class AIFeedbackCreate(BaseModel):
+    """Accept or correct a ticket's AI suggestion (staff).
+
+    ``accepted`` takes no category (the final category becomes the
+    suggestion); ``corrected`` requires one. Like the ticket category it
+    is stripped of surrounding whitespace, then 1 to 100 characters with
+    no NUL character. Whether a correction differs from the suggestion is
+    checked by the service, which reads the stored prediction.
+    ``expected_version`` (the ticket version the client last read) is
+    required.
+    """
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    decision: AIFeedbackDecision
+
+    corrected_category: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_CATEGORY_LENGTH,
+    )
+
+    expected_version: ExpectedVersion
+
+    @field_validator("corrected_category")
+    @classmethod
+    def reject_nul_characters(cls, value: str | None) -> str | None:
+        return _reject_nul(value)
+
+    @model_validator(mode="after")
+    def category_matches_decision(self):
+        if self.decision == "corrected" and self.corrected_category is None:
+            raise ValueError("A correction requires a category.")
+
+        if self.decision == "accepted" and self.corrected_category is not None:
+            raise ValueError("An accepted suggestion takes no corrected category.")
+
+        return self
+
+
+class AIFeedbackReviewer(BaseModel):
+    """The staff member who made a review: ID and display name only."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+
+    name: str
+
+
+def _check_review_consistency(
+    decision: str,
+    resulting_category: str,
+    corrected_category: str | None,
+    predicted_category: str | None = None,
+) -> None:
+    """A review's resulting category follows from its decision."""
+
+    if decision == "accepted":
+        if corrected_category is not None:
+            raise ValueError("An accepted review has no corrected category.")
+
+        if predicted_category is not None and resulting_category != predicted_category:
+            raise ValueError("An accepted review results in the predicted category.")
+
+    elif corrected_category is None or resulting_category != corrected_category:
+        raise ValueError("A corrected review results in its corrected category.")
+
+
+class AIFeedbackRead(BaseModel):
+    """One AI suggestion review, as staff see it (the review history).
+
+    ``resulting_category`` is the final category the review set: the
+    prediction when accepted, the correction when corrected.
+    ``prediction_min_confidence`` is NULL for a historical prediction (its
+    threshold was never recorded); ``review_min_confidence`` is the
+    threshold in force at review time. ``prediction_check`` says what
+    could be established about the stored prediction at review time; it
+    never claims the ticket text was edited.
+    """
+
+    id: int
+
+    decision: AIFeedbackDecision
+
+    resulting_category: str = Field(max_length=MAX_CATEGORY_LENGTH)
+
+    corrected_category: str | None = Field(max_length=MAX_CATEGORY_LENGTH)
+
+    corrected_to_model_label: bool | None
+
+    predicted_category: str = Field(max_length=MAX_CATEGORY_LENGTH)
+
+    prediction_confidence: UnitInterval
+
+    prediction_model_version: str | None
+
+    prediction_min_confidence: UnitInterval | None
+
+    review_min_confidence: UnitInterval
+
+    prediction_check: PredictionCheckValue
+
+    reviewer: AIFeedbackReviewer
+
+    created_at: datetime
+
+    @model_validator(mode="after")
+    def consistent(self):
+        _check_review_consistency(
+            self.decision,
+            self.resulting_category,
+            self.corrected_category,
+            self.predicted_category,
+        )
+
+        if (self.decision == "accepted") != (self.corrected_to_model_label is None):
+            raise ValueError("Only a corrected review says whether it is a model label.")
+
+        return self
+
+
+class AIFeedbackSummary(BaseModel):
+    """A ticket's current AI review (its latest), as staff see it.
+
+    ``category_differs_from_review`` is true when the ticket's current
+    final category, compared ignoring case and surrounding whitespace,
+    is not the category this review resulted in. It compares the two
+    current values only: it does not say when, how or by whom the
+    category was changed, and no edit history is implied.
+    ``review_count`` counts every review of the ticket, this one included.
+    """
+
+    decision: AIFeedbackDecision
+
+    resulting_category: str = Field(max_length=MAX_CATEGORY_LENGTH)
+
+    corrected_category: str | None = Field(max_length=MAX_CATEGORY_LENGTH)
+
+    reviewer: AIFeedbackReviewer
+
+    reviewed_at: datetime
+
+    review_count: int = Field(ge=1)
+
+    prediction_check: PredictionCheckValue
+
+    category_differs_from_review: bool
+
+    @model_validator(mode="after")
+    def consistent(self):
+        _check_review_consistency(self.decision, self.resulting_category, self.corrected_category)
+
+        return self
+
+
+# StaffTicketRead (above) refers to the AI review types defined here.
+StaffTicketRead.model_rebuild()
 
 
 class _TicketActionRequest(BaseModel):
