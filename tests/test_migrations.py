@@ -54,7 +54,8 @@ from app.db.migrations import (
 from app.db.schema_inspection import compare_schemas, describe_schema
 
 
-HEAD_REVISION = "0006"
+HEAD_REVISION = "0007"
+MODEL_VERSION_REVISION = "0006"
 NOTIFICATIONS_REVISION = "0005"
 MESSAGES_REVISION = "0004"
 ASSIGNMENT_REVISION = "0003"
@@ -251,6 +252,10 @@ def test_revision_history_is_linear_baseline_to_head() -> None:
     assert script.get_heads() == [HEAD_REVISION]
     assert (
         script.get_revision(HEAD_REVISION).down_revision
+        == MODEL_VERSION_REVISION
+    )
+    assert (
+        script.get_revision(MODEL_VERSION_REVISION).down_revision
         == NOTIFICATIONS_REVISION
     )
     assert (
@@ -290,6 +295,7 @@ def test_upgrade_head_initialises_empty_database(
         "ticket_messages",
         "notifications",
         "revoked_tokens",
+        "ticket_ai_feedback",
     }
     assert _current_revision(database_file) == [HEAD_REVISION]
 
@@ -308,6 +314,7 @@ def test_migrated_schema_matches_sqlalchemy_models(
         "ticket_messages",
         "notifications",
         "revoked_tokens",
+        "ticket_ai_feedback",
     }
 
     command.upgrade(alembic_config, "head")
@@ -428,9 +435,10 @@ def test_existing_database_stamp_and_upgrade_preserves_data(
         row + (0,) for row in users_before
     ]
     # Every existing ticket is unchanged: unassigned, at version 1, and
-    # without a recorded prediction model version.
+    # without a recorded prediction model version or prediction-time
+    # threshold (0007 never backfills one).
     assert _rows(legacy_database, "tickets") == [
-        row + (None, None, 1, None) for row in tickets_before
+        row + (None, None, 1, None, None) for row in tickets_before
     ]
     assert _rows(legacy_database, "revoked_tokens") == revoked_before
 
@@ -1051,6 +1059,7 @@ def test_reference_schema_is_built_from_migrations_in_a_temporary_database(
         "ticket_messages",
         "notifications",
         "revoked_tokens",
+        "ticket_ai_feedback",
     }
     assert reference["users"]["columns"]["token_version"] == (
         "INTEGER",
@@ -1632,9 +1641,10 @@ def test_0003_upgrade_preserves_existing_rows(database_0002: Path) -> None:
     assert _rows(database_0002, "users") == users_before
     assert _rows(database_0002, "revoked_tokens") == revoked_before
     # Every ticket keeps every value; the new columns are NULL, NULL, 1
-    # (and 0006's prediction_model_version is NULL).
+    # (and 0006's prediction_model_version and 0007's
+    # prediction_min_confidence are NULL).
     assert _rows(database_0002, "tickets") == [
-        row + (None, None, 1, None) for row in tickets_before
+        row + (None, None, 1, None, None) for row in tickets_before
     ]
     # No history is generated for existing tickets.
     assert _rows(database_0002, "ticket_events") == []

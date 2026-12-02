@@ -1,13 +1,14 @@
 # ResolveAI — System Architecture
 
-**Version:** 1.1
-**Status:** Implemented through Phase 7 (ticket assignment and agent workflow)
+**Version:** 1.2
+**Status:** Code implemented through Phase 13D (AI suggestion reviews and monitoring); each database must be upgraded to migration `0007` explicitly
 **Architecture style:** Modular monolith
 
 Sections 1 to 13 describe the overall system; section 14 covers admin user
-management and section 15 the ticket assignment and agent workflow. Where
-this document and the source code disagree, the source code is
-authoritative.
+management, section 15 the ticket assignment and agent workflow, section 16
+authentication hardening, and sections 17 to 19 the AI category suggestions,
+their explanations, and staff reviews of them with monitoring. Where this
+document and the source code disagree, the source code is authoritative.
 
 ## 1. Overview
 
@@ -218,6 +219,9 @@ The `tickets` table will contain:
 - `prediction_confidence`: Model confidence estimate (uncalibrated score)
 - `prediction_model_version`: Manifest version of the model that made the
   prediction; `NULL` without a prediction (migration `0006`)
+- `prediction_min_confidence`: The AI suggestion threshold in force when
+  the prediction was stored; `NULL` without a prediction and for historical
+  predictions stored before migration `0007` (see [section 19](#19-ai-suggestion-reviews-and-monitoring-phase-13d))
 - `category`: Final category, which may be empty until reviewed
 - `priority`: Low, Medium or High
 - `status`: Open, In Progress or Resolved
@@ -254,6 +258,12 @@ CHECK constraints restrict every enumerated column to these values. Events
 hold only IDs, fixed values and timestamps, never names, emails or ticket
 text. See [section 15.3](#153-ticket-history-ticketevent).
 
+### 6.4 Ticket AI feedback
+
+The `ticket_ai_feedback` table (revision `0007`) holds staff reviews of a
+ticket's AI suggestion, append-only. See
+[section 19.1](#191-data-model).
+
 ## 7. API contract
 
 | Method | Endpoint | Purpose |
@@ -271,9 +281,14 @@ text. See [section 15.3](#153-ticket-history-ticketevent).
 | PUT | `/api/tickets/{id}/assignment` | Assign, reassign or unassign (admin only) |
 | POST | `/api/tickets/{id}/claim` | Claim an unassigned ticket (agent only) |
 | PATCH | `/api/tickets/{id}/status` | Change status (admin, or the assigned agent) |
+| GET | `/api/tickets/{id}/ai-explanation` | Explain the stored AI prediction (admin and agent) |
+| POST | `/api/tickets/{id}/ai-feedback` | Accept or correct the AI suggestion (admin, or the assigned agent) |
+| GET | `/api/tickets/{id}/ai-feedback` | AI review history, newest first (admin and agent) |
 | GET | `/api/analytics/summary` | Ticket statistics (admin and agent) |
 | GET | `/api/analytics/operations` | Operational distributions and trends (admin and agent) |
 | GET | `/api/analytics/model-performance` | Saved model evaluation (admin and agent) |
+| GET | `/api/analytics/model-status` | AI model availability, version and threshold (admin and agent) |
+| GET | `/api/analytics/ai-feedback` | AI feedback monitoring, agent agreement not accuracy (admin and agent) |
 | GET | `/api/admin/users` | List, search and filter users (admin only) |
 | GET | `/api/admin/users/{user_id}` | Retrieve a user (admin only) |
 | POST | `/api/admin/users` | Create a user (admin only) |
@@ -1024,7 +1039,9 @@ prediction. The raw label, score and model version are stored; the final
 `category` is never written by the model.
 
 The staff-facing `ai_suggestion` is derived when a ticket is read, from the
-stored score and `AI_CATEGORY_MIN_CONFIDENCE` (default 0.70):
+stored score and the threshold recorded with the prediction
+(`prediction_min_confidence`, Phase 13D), or for a historical prediction
+without one from `AI_CATEGORY_MIN_CONFIDENCE` (default 0.70):
 `suggested` (score ≥ threshold), `no_confident_suggestion` (lower score;
 `category` null) or `unavailable` (no prediction). Abstention is a state,
 never a category. Operations analytics count suggestions the same way
@@ -1044,9 +1061,11 @@ only; `/api/health` is unchanged.
 
 The model is trained and benchmarked on synthetic Bitext e-commerce text.
 Benchmark figures are labelled as such and no live accuracy is reported.
-Measuring real accuracy, and any retraining, requires recorded staff
-accept/correct feedback and a category scheme that covers real tickets
-(planned for later Phase 13 steps).
+Staff accept/correct reviews are recorded since Phase 13D
+([section 19](#19-ai-suggestion-reviews-and-monitoring-phase-13d)), but they
+measure agent agreement with confident suggestions, not accuracy. Measuring
+real accuracy, and any retraining, still requires a blind, randomly sampled
+evaluation and a category scheme that covers real tickets.
 
 ### 17.6 Tests
 
@@ -1176,3 +1195,247 @@ estimator is only read, so concurrent requests are safe. No cache is used.
   every unavailable message, no duplicate requests, retry, invalid
   responses, HTML injection, unchanged final category, reset on a new
   ticket version, stale responses, and stacked columns at phone width.
+
+## 19. AI suggestion reviews and monitoring (Phase 13D)
+
+Staff can explicitly accept or correct a ticket's AI suggestion. Each
+decision is recorded, never inferred, and the recorded reviews are
+summarised for staff as agent-agreement figures, never as accuracy. The
+original prediction is never changed.
+
+| Component | Responsibility |
+|---|---|
+| `app/models/ticket_ai_feedback.py` | `TicketAIFeedback`; decision and prediction-check codes |
+| `alembic/versions/0007_ticket_ai_feedback.py` | `tickets.prediction_min_confidence`, `ticket_ai_feedback` |
+| `app/ml/predictor.py` | Eligibility (`describe_eligibility`, `is_review_eligible`), threshold helpers, `describe_suggestion`, `CategoryModel.check_prediction`, `supported_labels` |
+| `app/services/ticket_workflow.py` | `record_ai_feedback_with_result`, `list_ai_feedback`, `load_current_reviews`, `same_category` |
+| `app/services/ai_feedback_metrics.py` | Monitoring figures, rates and Wilson intervals |
+| `app/api/routes/tickets.py`, `app/api/routes/analytics.py` | The three endpoints; staff response fields |
+| `frontend/js/ai_feedback.js`, `frontend/js/ai_feedback_analytics.js` | Review panel; monitoring section |
+
+### 19.1 Data model
+
+`tickets.prediction_min_confidence` (`FLOAT`, nullable, no index, no CHECK
+constraint: adding one would rebuild the table) is set once, at creation,
+only together with a prediction; the service refuses a threshold without a
+prediction or outside 0 to 1. Existing rows received `NULL` and are never
+backfilled.
+
+`ticket_ai_feedback`:
+
+| Column | Notes |
+|---|---|
+| `id` | Primary key; the highest `id` of a ticket is its current review |
+| `ticket_id` | `fk_ticket_ai_feedback_ticket_id_tickets`, `ON DELETE CASCADE` |
+| `reviewer_user_id` | `fk_ticket_ai_feedback_reviewer_user_id_users` |
+| `decision` | `accepted` or `corrected` |
+| `corrected_category`, `corrected_to_model_label` | Set exactly for a correction (the category non-blank) |
+| `predicted_category`, `prediction_confidence`, `prediction_model_version` | Copy of the stored prediction at review time |
+| `prediction_min_confidence` | Copy of the recorded threshold; `NULL` for a historical prediction |
+| `review_min_confidence` | `AI_CATEGORY_MIN_CONFIDENCE` at review time |
+| `prediction_check` | One of the six statuses in 19.2 |
+| `created_at` | UTC |
+
+Seven named CHECK constraints (`ck_ticket_ai_feedback_*`) enforce the
+decision values, the correction rules, the check statuses and the 0–1
+ranges; index `ix_ticket_ai_feedback_ticket_id_id` on `(ticket_id, id)`
+serves the latest-review lookups and the cascade. Rows are inserted, never
+updated, and deleted only with their ticket; the resulting category is
+derived (the prediction when accepted, the correction when corrected).
+No ticket text is stored. Migration `0007` is described in
+[docs/database-migrations.md](database-migrations.md#9-upgrading-an-existing-database-to-0007).
+
+### 19.2 Eligibility and prediction checks
+
+Eligibility is decided from stored data only (`describe_eligibility`):
+
+| Value | When | Reviewable |
+|---|---|---|
+| `no_prediction` | No predicted category | No |
+| `suggested` | Recorded threshold, score ≥ it | Yes |
+| `below_threshold` | Recorded threshold, score < it (or no usable score) | No |
+| `historical` | No trustworthy recorded threshold (`NULL`, or outside 0–1) | Only while shown as a suggestion under the current setting |
+
+`describe_suggestion` (the staff `ai_suggestion`, the explanation endpoint
+and the operations chart) uses the recorded threshold, and the current
+setting only for historical predictions; `score >= threshold` is a
+suggestion everywhere. Changing the setting therefore never changes a
+prediction with a recorded threshold.
+
+`CategoryModel.check_prediction` records what can be established about the
+stored prediction at review time, using the verified model in memory:
+
+| Status | Meaning |
+|---|---|
+| `model_version_unknown` | No stored model version: never recomputed (an exact match would not prove which model made it) |
+| `model_unavailable` | No verified model loaded |
+| `model_version_different` | Made by another model version: not compared |
+| `check_failed` | Unusable stored prediction or current text, or inference failed |
+| `matched_current_model` | Same version; the current text gives the same category and a score within 1e-9 |
+| `different_current_prediction` | Same version; the current text does not reproduce it |
+
+It never logs, writes or raises, and no status claims that the ticket text
+was edited (a mismatch could also come from a code change to the input
+normalisation). `CategoryModel.explain` (section 18) is built on it and
+keeps its own reason codes and messages.
+
+### 19.3 Review workflow
+
+`record_ai_feedback_with_result`:
+
+1. Before any database work: `expected_version` is an integer, the decision
+   is `accepted` (no category) or `corrected` (1–100 characters after
+   stripping surrounding whitespace, no NUL), the current threshold is 0–1.
+2. `BEGIN IMMEDIATE` (`app.db.locking`), then re-read the actor and the
+   ticket.
+3. The actor is active and may manage the ticket (`can_manage_ticket`: an
+   administrator, or the agent it is assigned to); `expected_version`
+   matches; the ticket is reviewable; a correction differs from the
+   prediction (`same_category`: case-folded, surrounding whitespace
+   ignored).
+4. An identical repeat of the current review (same decision and resulting
+   category) returns it unchanged, after reading the stored version again:
+   a review is only ever committed with a version increment, so an
+   unchanged version proves the review already existed.
+5. A correction's `corrected_to_model_label` is decided against
+   `supported_labels()` (the verified model's manifest labels, or the
+   committed manifest alone); if neither can be read the correction is
+   refused (`503`).
+6. `check_prediction`, then one explicit conditional UPDATE:
+   `UPDATE tickets SET category, version = version + 1, updated_at WHERE id
+   = :id AND version = :expected_version`. It must change exactly one row,
+   otherwise `409`. It runs even when accepting leaves the category
+   unchanged, because the ORM's own version check only runs when a column
+   changes.
+7. Insert the review row; commit. Any failure rolls everything back.
+
+A locked database (`OperationalError`) is never reported as a version
+conflict. Concurrency tests on temporary SQLite files cover two reviews
+with and without the lock, an acceptance that changes no column, and a
+review racing an ordinary edit (`tests/test_ai_feedback_concurrency.py`).
+Without the lock, SQLite may refuse the second writer with "database is
+locked" instead of waiting; in either case exactly one change is written.
+
+After a recorded review the API writes one `ticket.ai_feedback` audit record
+with `actor_id`, `ticket_id`, `decision` and `model_version` (manifest
+format only): never the corrected category or any ticket text.
+
+### 19.4 API
+
+| Endpoint | Access | Response |
+|---|---|---|
+| `POST /api/tickets/{id}/ai-feedback` | admin, assigned agent | `StaffTicketRead` |
+| `GET /api/tickets/{id}/ai-feedback` | admin, agent | `list[AIFeedbackRead]`, newest first; reviewers as `{id, name}` |
+| `GET /api/analytics/ai-feedback` | admin, agent | `AIFeedbackMetrics` |
+
+Errors: `401`; `403` for customers (before the ticket is looked up) and for
+staff who do not manage the ticket; `404`; `409` for a stale version or "This
+ticket has no AI suggestion to review."; `422` for an invalid body or a
+correction equal to the suggestion; `503` when labels are unavailable. The
+analytics endpoint validates `model_version` against the manifest format
+and refuses it together with `unrecorded_version=true` (`422`).
+
+`StaffTicketRead` gained `prediction_min_confidence`, `ai_eligibility` and
+`ai_feedback` (`AIFeedbackSummary`: `decision`, `resulting_category`,
+`corrected_category`, `reviewer`, `reviewed_at`, `review_count`,
+`prediction_check`, `category_differs_from_review`). `AIFeedbackRead` (the
+history) has every column of 19.1 except the IDs of the ticket and reviewer,
+plus `resulting_category` and `reviewer` (`{id, name}`).
+`category_differs_from_review` compares the current final category with the
+latest review's result only; no edit history is implied, and the panel shows
+"Current final category does not match the recorded AI review." Ticket lists load every current review with one query
+(`load_current_reviews`: latest row and count per ticket through a grouped
+subquery, reviewer joined). `CustomerTicketRead` is unchanged, and customer
+requests never load review data.
+
+### 19.5 Frontend
+
+`ai_feedback.js` (the review panel) and `ai_explanation.js` (section 18)
+are independent modules created by `tickets.js` in the ticket details
+modal; both reset when the ticket changes or the modal closes. The review
+panel shows Accept / Correct only to staff who can manage the ticket
+(`canEditTicket`) and only for a reviewable suggestion, confirms before
+accepting over a different final category, offers the 11 labels as a
+datalist while accepting any text, prevents double submissions, and after a
+`409` reloads the ticket through the existing reload. It shows the latest
+review, the review count, the category-difference note and a fixed message
+per prediction check.
+
+`ai_feedback_analytics.js` renders the monitoring section of the analytics
+page, loaded only after the page's staff check. It never calculates a rate:
+it shows the API's numerators, denominators and values, and an interval only
+when supplied. Its model-version filter uses index keys as option values,
+and a newer selection is never overwritten by an older response.
+
+All three modules build the DOM with `textContent`; none uses `innerHTML`
+or puts response text into attributes. Headless-browser harnesses test them,
+including HTML-injection payloads and a 400 px layout.
+
+### 19.6 Monitoring
+
+`get_ai_feedback_metrics` runs one query (every ticket's scalar prediction
+columns and final category, left-joined to its current review through a
+grouped `MAX(id)`/`COUNT` subquery; no ticket text) and counts in Python with
+the same helpers as the review service. On SQLite the subquery uses the
+covering index `ix_ticket_ai_feedback_ticket_id_id`. A synthetic benchmark on
+a temporary file (about 0.75 s for 50,000 tickets) does not establish
+production performance.
+
+- **Current cohort** (recorded threshold): eligible, below threshold,
+  reviewed (eligible with a review), not reviewed, accepted and corrected
+  (by the latest review), corrected to a model label or outside the labels,
+  implicit matches (eligible, not reviewed, final category equals the
+  prediction: never counted as accepted), category differs from the review,
+  reviews changed; review rate = reviewed / eligible, acceptance and
+  correction rates over reviewed.
+- **Historical cohort** (no trustworthy recorded threshold): the same review
+  counts and acceptance and correction rates, **no review rate**; never
+  added to the current cohort or its breakdowns.
+- Prediction-check counts over every reviewed ticket; breakdowns by
+  predicted category and by fixed 0.1-wide score bands (current cohort), and
+  by model version with both cohorts (`NULL`: "Unrecorded (before 13B)").
+- Each rate carries its numerator and denominator; its value only when its
+  own denominator is at least `MIN_RATE_SAMPLE` (30); correction rates add a
+  Wilson score 95% interval only then (checked against published values and
+  SciPy).
+- The filter `model_version=<version>` or `unrecorded_version=true` limits
+  every figure to predictions of that version.
+
+These figures are not model accuracy: only suggestions above the threshold
+are reviewed, staff choose which tickets to review and see the suggestion
+first, one reviewer decides each ticket, and final categories are not
+limited to the model's labels. The response carries a fixed disclaimer
+saying so. An accuracy claim would need a blind, randomly sampled evaluation
+of all predictions against a category scheme that covers real tickets.
+
+### 19.7 Safeguards
+
+- Customers never receive prediction, threshold, eligibility, review or
+  reviewer data, and get `403` from all three endpoints.
+- The audit log never contains corrected categories or ticket text.
+- Nothing retrains the model; reviews are only stored and summarised.
+- Only the manifest-verified model is used (section 17.2); no feedback
+  changes the artifact or the manifest.
+- Migration `0007` changes no existing value and creates no review for
+  existing tickets; it is applied explicitly, after a verified backup and a
+  rehearsal on a copy. Downgrading discards reviews and recorded thresholds.
+
+### 19.8 Tests
+
+- `tests/test_migration_0007.py`, `tests/test_ticket_ai_feedback_models.py`:
+  column and table, every constraint, cascade, no backfill, upgrade and
+  downgrade, schema equality.
+- `tests/test_ticket_prediction_threshold.py`, `tests/test_ai_eligibility.py`,
+  `tests/test_prediction_check.py`: the stored threshold, eligibility at
+  every boundary, historical display, every prediction check, and
+  `explain()` unchanged.
+- `tests/test_ai_feedback_service.py`, `tests/test_ai_feedback_concurrency.py`:
+  permissions, eligibility, validation, idempotency, rollback, history, and
+  the four SQLite races.
+- `tests/test_ai_feedback_schemas.py`, `tests/test_ai_feedback_api.py`:
+  validation, the error matrix, privacy, audit content, batched loading.
+- `tests/test_ai_feedback_metrics.py`: every definition, cohort separation,
+  29 and 30 observations, per-row sample sizes, Wilson references, filters,
+  one query, API permissions and privacy.
+- `tests/test_frontend_ai_feedback.py`, `tests/test_frontend_ai_feedback_analytics.py`
+  with their harnesses: static safety checks and headless-browser behaviour.

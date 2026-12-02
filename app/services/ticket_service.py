@@ -1,4 +1,5 @@
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -43,6 +44,29 @@ def _commit_changes(db: Session) -> None:
         raise primary from None
 
 
+def _check_prediction_threshold(value: object, *, has_prediction: bool) -> None:
+    """Refuse a threshold without a prediction, or outside 0..1.
+
+    The ``tickets`` column has no CHECK constraint (adding one would
+    rebuild the table), so this is where the range is enforced. Fixed
+    messages only: the value is never repeated.
+    """
+
+    if value is None:
+        return
+
+    if not has_prediction:
+        raise ValueError("A prediction threshold requires a stored prediction.")
+
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not 0.0 <= value <= 1.0
+    ):
+        raise ValueError("The prediction threshold must be a number from 0 to 1.")
+
+
 def create_ticket(
     db: Session,
     *,
@@ -53,6 +77,7 @@ def create_ticket(
     predicted_category: str | None = None,
     prediction_confidence: float | None = None,
     prediction_model_version: str | None = None,
+    prediction_min_confidence: float | None = None,
     category: str | None = None,
     priority: str = "Medium",
     status: str = "Open",
@@ -65,9 +90,21 @@ def create_ticket(
     re-raised; a failed rollback is attached as a secondary failure
     (``app.db.errors.rollback_failure_of``).
 
+    ``prediction_min_confidence`` is the suggestion threshold in force
+    when the prediction was made. It is stored only together with a
+    prediction (``predicted_category`` and ``prediction_confidence``) and
+    must be a finite number from 0 to 1. A prediction without a threshold
+    is still accepted: that is how historical predictions look.
+
     Text containing a NUL character is refused with
-    ``InvalidTicketTextError`` before anything is added to the session.
+    ``InvalidTicketTextError``, and an invalid threshold with
+    ``ValueError``, before anything is added to the session.
     """
+
+    _check_prediction_threshold(
+        prediction_min_confidence,
+        has_prediction=predicted_category is not None and prediction_confidence is not None,
+    )
 
     # Before Ticket(): setting ``creator`` already adds it to the session.
     check_ticket_text(
@@ -87,6 +124,7 @@ def create_ticket(
         predicted_category=predicted_category,
         prediction_confidence=prediction_confidence,
         prediction_model_version=prediction_model_version,
+        prediction_min_confidence=prediction_min_confidence,
         category=category,
         priority=priority,
         status=status,

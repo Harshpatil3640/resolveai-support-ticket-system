@@ -29,8 +29,9 @@ migrate on startup, and scripts such as `app.scripts.create_agent` only
 | `0004` | **Ticket conversations.** Creates the `ticket_messages` table (`id`, `ticket_id`, `sender_user_id`, `sender_role`, `content`, `created_at`). `ticket_id` references `tickets.id` with `ON DELETE CASCADE`; `sender_user_id` references `users.id`. Named CHECK constraints allow only the roles `admin`, `agent` and `customer` and reject blank content or content over 10,000 characters. Index `ix_ticket_messages_ticket_id_id` on `(ticket_id, id)`. No existing table is altered: every user, ticket and history row is left as it is. Downgrading to `0003` drops the index and the table (and every message). Rehearse on a copy first, as in [section 8](#8-upgrading-an-existing-database-to-0003). |
 | `0005` | **Notifications.** Creates the `notifications` table (one row per recipient per event; IDs, type code and timestamps only, never message content), with foreign keys to `users`, `tickets` and `ticket_messages` (the last two `ON DELETE CASCADE`), named CHECK constraints, a unique `(message_id, recipient_user_id)` constraint and three indexes. No existing table is altered and existing messages are not backfilled. Downgrading to `0004` drops the table (and every notification). |
 | `0006` | **AI model version.** Adds `tickets.prediction_model_version` (`VARCHAR(64)`, nullable, no index) with a native `ALTER TABLE ... ADD COLUMN`, so `tickets` is not rebuilt and its constraints are untouched. Existing tickets keep every value, including their predictions, and receive `NULL`. Downgrading to `0005` uses a native `DROP COLUMN` (SQLite 3.35+) and discards only the recorded model versions. |
+| `0007` | **AI suggestion reviews.** Adds `tickets.prediction_min_confidence` (`FLOAT`, nullable, no index, no constraint) with a native `ADD COLUMN`, and creates the append-only `ticket_ai_feedback` table: foreign keys to `tickets.id` (`ON DELETE CASCADE`) and `users.id`, seven named CHECK constraints, and index `ix_ticket_ai_feedback_ticket_id_id` on `(ticket_id, id)`. `tickets` is not rebuilt. Existing tickets keep every value and receive `NULL` for the threshold (**no historical threshold is inferred**); no review is created for any existing ticket. Downgrading to `0006` drops the index and table (every review) and then the column (every recorded threshold). See [section 9](#9-upgrading-an-existing-database-to-0007). |
 
-`alembic heads` reports `0006`. A database is only at `0006` once
+`alembic heads` reports `0007`. A database is only at `0007` once
 `alembic upgrade head` has been run against it; check with `alembic current`.
 
 ## 1. Install dependencies
@@ -245,6 +246,10 @@ that revision (see "Inconsistent records or schema mismatch").
 
 ## 8. Upgrading an existing database to 0003
 
+> **Historical (Phase 7).** This section applies only to a database still
+> below `0003`. The current upgrade is to `0007`: see
+> [section 9](#9-upgrading-an-existing-database-to-0007).
+
 Revision `0003` adds ticket assignment, ticket versioning and the
 `ticket_events` history table. Application code from Phase 7 onward
 requires it: the API, the provisioning scripts and the frontend's
@@ -408,6 +413,67 @@ administrator, tickets can be claimed by agents but not assigned.
 - Never edit `alembic_version` by hand to "skip" `0003`; the provisioning
   check compares the real schema with the recorded revision and refuses a
   mismatch.
+
+## 9. Upgrading an existing database to 0007
+
+Revision `0007` adds what staff reviews of AI suggestions (Phase 13D) need.
+The application code requires it: run it before starting the new code.
+
+### What the upgrade changes
+
+- `tickets.prediction_min_confidence`: the AI suggestion threshold in force
+  when a ticket's prediction was stored. New tickets record it. Existing
+  rows receive `NULL`: their threshold was never recorded, so the
+  application treats their predictions as **historical** and reports them
+  separately. Nothing is backfilled or inferred.
+- `ticket_ai_feedback`: one row per staff review (accepted or corrected),
+  never updated; a ticket's current review is its row with the highest
+  `id`. It starts empty. A final category that already equals a prediction
+  is **not** turned into a review.
+- No other table changes, and `tickets` is not rebuilt (native
+  `ALTER TABLE ... ADD COLUMN`), so its CHECK constraints, foreign keys and
+  indexes are untouched.
+
+### Procedure
+
+1. Stop the application and confirm nothing else is writing to the
+   database.
+2. Confirm the starting state: `alembic current` reports `0006 (head)`
+   with the old code, or `0006` with the new code (which reports head
+   `0007`).
+3. Back up the database file (for example to
+   `resolveai.db.pre-phase13d-0007-<date>.bak`) and verify the copy: open it
+   read-only, run `PRAGMA integrity_check` (expect `ok`) and
+   `PRAGMA foreign_key_check` (expect no rows), and confirm it reports
+   revision `0006` and the same row counts as the original.
+4. Rehearse on a second, disposable copy, targeted with `-x db_url=...`
+   as in [Rehearsing on a copy](#rehearsing-on-a-copy-optional) (never by
+   editing `alembic.ini`):
+
+   ```cmd
+   copy resolveai.db rehearsal-0007.db
+   alembic -x db_url=sqlite:///rehearsal-0007.db upgrade head
+   alembic -x db_url=sqlite:///rehearsal-0007.db downgrade 0006
+   alembic -x db_url=sqlite:///rehearsal-0007.db upgrade head
+   ```
+
+   Check the new column and table, and integrity, after each step.
+5. Upgrade the real database: `alembic upgrade head`.
+6. Verify: `alembic current` reports `0007 (head)`; integrity and
+   foreign-key checks pass; every ticket kept its values, with
+   `prediction_min_confidence` `NULL`; `ticket_ai_feedback` is empty.
+7. Start the application.
+
+### Recovery precautions
+
+- If the upgrade fails, Alembic rolls back the transaction and the database
+  stays at `0006`. Investigate before retrying.
+- **Downgrading discards data**: every review in `ticket_ai_feedback` and
+  every recorded `prediction_min_confidence`. Upgrading again does not
+  restore them. Once reviews exist, restore from a backup rather than
+  downgrading, and never downgrade without a fresh backup.
+- The application code from Phase 13D onward requires `0007`; do not run it
+  against a downgraded database.
 
 ## Downgrading
 

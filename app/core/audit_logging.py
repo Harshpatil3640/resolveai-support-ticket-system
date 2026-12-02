@@ -43,8 +43,8 @@ so such a configuration should state ``propagate`` explicitly.
 Records are written only through the fixed-field helpers at the end of
 this module (``log_admin_action``, the ``log_ticket_*`` and the
 ``log_login_*``/``log_logout`` functions), which log safe fields only (IDs,
-action names, role and status values, keyed account digests and client
-network addresses).
+action names, role and status values, AI review decisions and model
+versions, keyed account digests and client network addresses).
 """
 
 import logging
@@ -169,6 +169,10 @@ _BARE_VALUE = re.compile(r"[A-Za-z0-9_.:-]+")
 
 _TICKET_STATUSES = frozenset({"Open", "In Progress", "Resolved"})
 _ASSIGNMENT_EVENT_TYPES = frozenset({"assigned", "reassigned", "unassigned"})
+_AI_FEEDBACK_DECISIONS = frozenset({"accepted", "corrected"})
+# The model manifest's model_version format (app.ml.predictor
+# MODEL_VERSION_PATTERN): letters, digits, ".", "_" and "-" only.
+_MODEL_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _UNRECOGNISED = "unrecognised"
 
 _LIMIT_TYPES = frozenset({"pair", "ip", "account"})
@@ -302,6 +306,47 @@ def log_ticket_status_change(
             "status_after": _allowed(status_after, _TICKET_STATUSES),
         },
     )
+
+
+def log_ticket_ai_feedback(
+    *,
+    actor_id: int,
+    ticket_id: int,
+    decision: str,
+    model_version: str | None,
+) -> None:
+    """``ticket.ai_feedback``: staff accepted or corrected an AI suggestion.
+
+    Logged only when a review was recorded (not for an identical repeat).
+    ``decision`` is ``accepted`` or ``corrected``; ``model_version`` is the
+    stored prediction's model version (none for a pre-Phase 13B
+    prediction), logged only in the manifest's version format. The
+    corrected category is free text and is never logged, nor is any
+    ticket text.
+    """
+
+    _emit_audit_record(
+        TICKET_ACTION,
+        {
+            "action": "ticket.ai_feedback",
+            "actor_id": _id(actor_id),
+            "ticket_id": _id(ticket_id),
+            "decision": _allowed(decision, _AI_FEEDBACK_DECISIONS),
+            "model_version": _model_version(model_version),
+        },
+    )
+
+
+def _model_version(value: object) -> str | None:
+    """A model version in the manifest format; anything else is "unrecognised"."""
+
+    if value is None:
+        return None
+
+    if isinstance(value, str) and _MODEL_VERSION.fullmatch(value):
+        return value
+
+    return _UNRECOGNISED
 
 
 def log_ticket_deletion(*, actor_id: int, ticket_id: int) -> None:

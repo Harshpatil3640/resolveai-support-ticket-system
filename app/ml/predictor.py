@@ -35,8 +35,11 @@ Scores
 The score is the highest class probability of an uncalibrated
 ``LogisticRegression``. It ranks predictions but is NOT a probability that
 the suggestion is correct. Whether a score is high enough to be shown as a
-suggestion is decided by ``describe_suggestion`` and the
-``AI_CATEGORY_MIN_CONFIDENCE`` setting.
+suggestion is decided by ``describe_suggestion``: against the threshold
+recorded when the prediction was made (``prediction_min_confidence``),
+or the current ``AI_CATEGORY_MIN_CONFIDENCE`` setting for a historical
+prediction without one. ``describe_eligibility`` says whether it was a
+suggestion from stored data alone.
 """
 
 import hashlib
@@ -156,6 +159,66 @@ class ExplanationOutcome:
     explanation: TextExplanation | None = None
     model_version: str | None = None
     input_truncated: bool = False
+
+
+class PredictionCheckStatus(StrEnum):
+    """What could be established about a stored prediction (fixed codes).
+
+    The values equal ``app.models.ticket_ai_feedback.PREDICTION_CHECK_STATUSES``
+    (stored with each AI review). None of them claims that the ticket text
+    was edited: ``different_current_prediction`` only says the current
+    text does not reproduce the stored prediction with the same model
+    version.
+    """
+
+    # Same model version, and the current text gives the same category
+    # and a score within PREDICTION_MATCH_TOLERANCE.
+    MATCHED_CURRENT_MODEL = "matched_current_model"
+    # Same model version, but the current text gives another category or
+    # a score outside the tolerance.
+    DIFFERENT_CURRENT_PREDICTION = "different_current_prediction"
+    # No stored model version (a pre-Phase 13B prediction): which model
+    # made it cannot be known, so nothing is recomputed.
+    MODEL_VERSION_UNKNOWN = "model_version_unknown"
+    # Made by another model version than the one loaded: not comparable.
+    MODEL_VERSION_DIFFERENT = "model_version_different"
+    # No verified model is loaded.
+    MODEL_UNAVAILABLE = "model_unavailable"
+    # The stored prediction is unusable, the current text cannot be used
+    # as model input, or inference failed.
+    CHECK_FAILED = "check_failed"
+
+
+# Internal detail of CHECK_FAILED (fixed codes, never shown to clients).
+CHECK_FAILURE_INVALID_STORED_PREDICTION = "invalid_stored_prediction"
+CHECK_FAILURE_INVALID_INPUT = "invalid_input"
+CHECK_FAILURE_INFERENCE_FAILED = "inference_failed"
+
+
+@dataclass(frozen=True)
+class PredictionCheck:
+    """The result of ``CategoryModel.check_prediction``.
+
+    ``model_version`` is the loaded model's version (None when no model is
+    loaded). ``model_input``, ``category`` and ``score`` are the
+    recomputed input and prediction, set exactly when the prediction was
+    recomputed (``matched_current_model`` or
+    ``different_current_prediction``). ``failure`` and ``error_type``
+    detail ``check_failed`` for the caller's own handling and logging;
+    neither ever contains ticket text.
+    """
+
+    status: PredictionCheckStatus
+    model_version: str | None = None
+    model_input: "InferenceInput | None" = None
+    category: str | None = None
+    score: float | None = None
+    failure: str | None = None
+    error_type: str | None = None
+
+    @property
+    def matched(self) -> bool:
+        return self.status is PredictionCheckStatus.MATCHED_CURRENT_MODEL
 
 
 # ---------------------------------------------------------------------------
@@ -426,6 +489,31 @@ class CategoryModel:
             unavailable_reason=self._reason,
         )
 
+    def supported_labels(self) -> tuple[str, ...]:
+        """The category labels of the model (the manifest's ``labels``).
+
+        From the verified model when it is loaded; otherwise from the
+        manifest alone (it is committed, while the artifact may not be
+        provisioned), validated exactly as at load. Empty if neither can
+        be read. Never raises, never loads anything but the manifest, and
+        never changes the model's state.
+        """
+
+        status = self.load()
+
+        if status.available:
+            return tuple(status.labels)
+
+        try:
+            raw = _read_bounded(
+                self.manifest_path,
+                MAX_MANIFEST_BYTES,
+                UnavailableReason.MANIFEST_INVALID,
+            )
+            return tuple(parse_manifest(json.loads(raw.decode("utf-8"))).labels)
+        except (_ModelRejected, OSError, UnicodeDecodeError, ValueError):
+            return ()
+
     def predict(self, *, title: object, description: object) -> CategoryPrediction | None:
         """The raw top category and score, or None if none can be made.
 
@@ -457,6 +545,103 @@ class CategoryModel:
             model_version=self._manifest.model_version,
         )
 
+    def check_prediction(
+        self,
+        *,
+        title: object,
+        description: object,
+        predicted_category: str | None,
+        prediction_score: float | None,
+        prediction_model_version: str | None,
+    ) -> PredictionCheck:
+        """What can be established about a ticket's *stored* prediction.
+
+        In order:
+
+        1. No stored model version (a pre-Phase 13B prediction):
+           ``model_version_unknown``. Nothing is recomputed, whether or not
+           a model is loaded: even an exact match would not show which
+           model made the prediction.
+        2. No verified model loaded: ``model_unavailable``.
+        3. Another model version than the loaded one:
+           ``model_version_different`` (nothing is recomputed).
+        4. A stored prediction without a category or a finite score:
+           ``check_failed``.
+        5. The prediction is recomputed from the ticket's *current* text,
+           exactly as at ticket creation. Text that cannot be used as
+           model input, or a failing inference: ``check_failed``.
+        6. Same category and a score within ``PREDICTION_MATCH_TOLERANCE``:
+           ``matched_current_model``; otherwise
+           ``different_current_prediction``. Neither says whether the text
+           was ever edited.
+
+        Uses only the already-verified model in memory. Never raises,
+        never writes and never logs (callers log ``error_type`` if they
+        wish); nothing about the text leaves this method.
+        """
+
+        available = self.load().available and self._manifest is not None
+
+        if prediction_model_version is None:
+            return PredictionCheck(
+                PredictionCheckStatus.MODEL_VERSION_UNKNOWN,
+                model_version=self._manifest.model_version if available else None,
+            )
+
+        if not available:
+            return PredictionCheck(PredictionCheckStatus.MODEL_UNAVAILABLE)
+
+        version = self._manifest.model_version
+
+        if prediction_model_version != version:
+            return PredictionCheck(PredictionCheckStatus.MODEL_VERSION_DIFFERENT, model_version=version)
+
+        if (
+            not predicted_category
+            or isinstance(prediction_score, bool)
+            or not isinstance(prediction_score, (int, float))
+            or not math.isfinite(prediction_score)
+        ):
+            return PredictionCheck(
+                PredictionCheckStatus.CHECK_FAILED,
+                model_version=version,
+                failure=CHECK_FAILURE_INVALID_STORED_PREDICTION,
+            )
+
+        try:
+            model_input = build_inference_input(title, description)
+        except ValueError:
+            return PredictionCheck(
+                PredictionCheckStatus.CHECK_FAILED,
+                model_version=version,
+                failure=CHECK_FAILURE_INVALID_INPUT,
+            )
+
+        try:
+            category, score = _top_prediction(self._model, model_input.text)
+        except Exception as error:
+            return PredictionCheck(
+                PredictionCheckStatus.CHECK_FAILED,
+                model_version=version,
+                failure=CHECK_FAILURE_INFERENCE_FAILED,
+                error_type=type(error).__name__,
+            )
+
+        matched = (
+            category == predicted_category
+            and abs(score - prediction_score) <= PREDICTION_MATCH_TOLERANCE
+        )
+
+        return PredictionCheck(
+            PredictionCheckStatus.MATCHED_CURRENT_MODEL
+            if matched
+            else PredictionCheckStatus.DIFFERENT_CURRENT_PREDICTION,
+            model_version=version,
+            model_input=model_input,
+            category=category,
+            score=score,
+        )
+
     def explain(
         self,
         *,
@@ -469,12 +654,13 @@ class CategoryModel:
         """Explain a ticket's *stored* prediction, or say why not.
 
         The prediction is recomputed from the ticket's current text with
-        the verified model, exactly as at ticket creation. It is explained
-        only if it is still the stored prediction (same model version,
-        category, and score within ``PREDICTION_MATCH_TOLERANCE``);
-        otherwise ``prediction_mismatch`` (the text was edited, or the
-        prediction came from another or an unrecorded model version), and
-        no contribution is returned. Nothing is written anywhere.
+        the verified model, exactly as at ticket creation
+        (``check_prediction``). It is explained only if it is still the
+        stored prediction (same model version, category, and score within
+        ``PREDICTION_MATCH_TOLERANCE``); otherwise ``prediction_mismatch``
+        (the current text does not reproduce it, or the prediction came
+        from another or an unrecorded model version), and no contribution
+        is returned. Nothing is written anywhere.
 
         Never raises. Nothing about the text is logged.
         """
@@ -487,33 +673,44 @@ class CategoryModel:
 
         version = self._manifest.model_version
 
+        # Before any stored-prediction check, as in Phase 13C.
         if not self._explainable:
             return ExplanationOutcome(ExplanationReason.UNSUPPORTED_MODEL, model_version=version)
 
-        if (
-            prediction_model_version is None
-            or prediction_model_version != version
-            or prediction_score is None
-            or not math.isfinite(prediction_score)
-        ):
+        # A missing or non-finite stored score cannot be the model's
+        # prediction (Phase 13C: a mismatch, decided before the text is read).
+        if prediction_score is None or not math.isfinite(prediction_score):
             return ExplanationOutcome(ExplanationReason.PREDICTION_MISMATCH, model_version=version)
 
-        try:
-            model_input = build_inference_input(title, description)
-        except ValueError:
-            return ExplanationOutcome(ExplanationReason.INVALID_INPUT, model_version=version)
+        check = self.check_prediction(
+            title=title,
+            description=description,
+            predicted_category=predicted_category,
+            prediction_score=prediction_score,
+            prediction_model_version=prediction_model_version,
+        )
 
-        try:
-            category, score = _top_prediction(self._model, model_input.text)
-        except Exception as error:
-            logger.warning("AI category explanation failed (%s).", type(error).__name__)
-            return ExplanationOutcome(ExplanationReason.EXPLANATION_FAILED, model_version=version)
+        if check.status is PredictionCheckStatus.MODEL_UNAVAILABLE:
+            return ExplanationOutcome(ExplanationReason.MODEL_UNAVAILABLE)
 
-        if (
-            category != predicted_category
-            or abs(score - prediction_score) > PREDICTION_MATCH_TOLERANCE
-        ):
+        if check.status is PredictionCheckStatus.CHECK_FAILED:
+            if check.failure == CHECK_FAILURE_INVALID_INPUT:
+                return ExplanationOutcome(ExplanationReason.INVALID_INPUT, model_version=version)
+
+            if check.failure == CHECK_FAILURE_INFERENCE_FAILED:
+                logger.warning("AI category explanation failed (%s).", check.error_type)
+                return ExplanationOutcome(
+                    ExplanationReason.EXPLANATION_FAILED, model_version=version
+                )
+
             return ExplanationOutcome(ExplanationReason.PREDICTION_MISMATCH, model_version=version)
+
+        # model_version_unknown, model_version_different and
+        # different_current_prediction: never explained.
+        if not check.matched:
+            return ExplanationOutcome(ExplanationReason.PREDICTION_MISMATCH, model_version=version)
+
+        model_input, category, score = check.model_input, check.category, check.score
 
         try:
             explanation = explain_text(self._model, model_input.text)
@@ -588,39 +785,162 @@ UNAVAILABLE_MESSAGE = (
 )
 
 
+# ---------------------------------------------------------------------------
+# Eligibility (Phase 13D): was the stored prediction a suggestion?
+# ---------------------------------------------------------------------------
+
+# Decided from stored data only, so it never changes with the setting:
+#   no_prediction    nothing was predicted;
+#   suggested        threshold recorded at prediction time, score >= it;
+#   below_threshold  threshold recorded at prediction time, score < it
+#                    (or no usable score);
+#   historical       a prediction whose prediction-time threshold was never
+#                    recorded (stored before migration 0007): unknown.
+AI_ELIGIBILITY_NO_PREDICTION = "no_prediction"
+AI_ELIGIBILITY_SUGGESTED = "suggested"
+AI_ELIGIBILITY_BELOW_THRESHOLD = "below_threshold"
+AI_ELIGIBILITY_HISTORICAL = "historical"
+
+AI_ELIGIBILITIES: tuple[str, ...] = (
+    AI_ELIGIBILITY_NO_PREDICTION,
+    AI_ELIGIBILITY_SUGGESTED,
+    AI_ELIGIBILITY_BELOW_THRESHOLD,
+    AI_ELIGIBILITY_HISTORICAL,
+)
+
+
+def _is_unit_interval(value: object) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+        and 0.0 <= value <= 1.0
+    )
+
+
+def recorded_threshold(prediction_min_confidence: object) -> float | None:
+    """The stored prediction-time threshold, or None if it is unknown.
+
+    NULL means a historical prediction. A stored value that is not a
+    number from 0 to 1 (never written by the application) is not trusted
+    and is also treated as unknown: no threshold is ever inferred.
+    """
+
+    if _is_unit_interval(prediction_min_confidence):
+        return float(prediction_min_confidence)
+
+    return None
+
+
+def suggestion_threshold(
+    *,
+    prediction_min_confidence: object,
+    current_min_confidence: float,
+) -> float:
+    """The threshold a stored prediction is shown against.
+
+    Its recorded prediction-time threshold when known; otherwise (a
+    historical prediction) the current ``AI_CATEGORY_MIN_CONFIDENCE``.
+    """
+
+    recorded = recorded_threshold(prediction_min_confidence)
+
+    return current_min_confidence if recorded is None else recorded
+
+
+def describe_eligibility(
+    *,
+    predicted_category: str | None,
+    score: object,
+    prediction_min_confidence: object,
+) -> str:
+    """Whether a stored prediction was a suggestion when it was made.
+
+    Uses stored data only, never the current setting, so it cannot change
+    when ``AI_CATEGORY_MIN_CONFIDENCE`` changes. ``score >= threshold`` is
+    a suggestion, exactly as in ``describe_suggestion``.
+    """
+
+    if not predicted_category:
+        return AI_ELIGIBILITY_NO_PREDICTION
+
+    threshold = recorded_threshold(prediction_min_confidence)
+
+    if threshold is None:
+        return AI_ELIGIBILITY_HISTORICAL
+
+    if _is_finite_number(score) and score >= threshold:
+        return AI_ELIGIBILITY_SUGGESTED
+
+    return AI_ELIGIBILITY_BELOW_THRESHOLD
+
+
+def is_review_eligible(*, eligibility: str, suggestion_status: str) -> bool:
+    """Whether staff may accept or correct the AI suggestion (decision D3).
+
+    A ``suggested`` prediction always; a ``historical`` one only while it
+    is shown as a suggestion under the current threshold. Never a
+    below-threshold prediction or a ticket without one.
+    """
+
+    if eligibility == AI_ELIGIBILITY_SUGGESTED:
+        return True
+
+    return eligibility == AI_ELIGIBILITY_HISTORICAL and suggestion_status == SUGGESTED
+
+
+def _is_finite_number(value: object) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+    )
+
+
 def describe_suggestion(
     *,
     predicted_category: str | None,
     score: float | None,
     model_version: str | None,
     min_confidence: float,
+    prediction_min_confidence: object = None,
 ) -> dict[str, object]:
     """The staff-facing suggestion state for a stored raw prediction.
 
+    The threshold is the prediction's recorded prediction-time threshold
+    (``prediction_min_confidence``) when known, else ``min_confidence``
+    (the current ``AI_CATEGORY_MIN_CONFIDENCE``, used for historical
+    predictions); the returned ``min_confidence`` is the one applied.
+
     ``suggested`` only when a category and a score exist and the score is
-    at least ``min_confidence``; then ``category`` is the suggestion.
+    at least that threshold; then ``category`` is the suggestion.
     Otherwise ``no_confident_suggestion`` (a score exists but is too low)
     or ``unavailable`` (nothing was predicted), and ``category`` is None:
     abstention is never represented as a category.
     """
+
+    threshold = suggestion_threshold(
+        prediction_min_confidence=prediction_min_confidence,
+        current_min_confidence=min_confidence,
+    )
 
     if not predicted_category:
         return {
             "status": UNAVAILABLE,
             "category": None,
             "score": None,
-            "min_confidence": min_confidence,
+            "min_confidence": threshold,
             "model_version": model_version,
             "message": UNAVAILABLE_MESSAGE,
         }
 
-    confident = score is not None and math.isfinite(score) and score >= min_confidence
+    confident = _is_finite_number(score) and score >= threshold
 
     return {
         "status": SUGGESTED if confident else NO_CONFIDENT_SUGGESTION,
         "category": predicted_category if confident else None,
         "score": score,
-        "min_confidence": min_confidence,
+        "min_confidence": threshold,
         "model_version": model_version,
         "message": SUGGESTED_MESSAGE if confident else NO_CONFIDENT_SUGGESTION_MESSAGE,
     }

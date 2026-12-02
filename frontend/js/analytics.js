@@ -765,6 +765,39 @@ async function loadModelStatus() {
 
 
 // =========================================
+// AI FEEDBACK (AGENT REVIEWS)
+// =========================================
+
+// Staff only: called after the role check. The section shows the API's
+// figures as returned (ai_feedback_analytics.js); nothing is calculated
+// here.
+async function loadAiFeedbackAnalytics() {
+    const container = document.getElementById("aiFeedbackAnalytics");
+
+    if (!container || !window.ResolveAIFeedbackAnalytics) {
+        return;
+    }
+
+    const section = window.ResolveAIFeedbackAnalytics.createSection({
+        request: async url => {
+            const response = await authenticatedFetch(url);
+
+            await checkApiResponse(
+                response,
+                "Unable to retrieve the AI feedback figures."
+            );
+
+            return response.json();
+        }
+    });
+
+    container.replaceChildren(section.element);
+
+    await section.load();
+}
+
+
+// =========================================
 // INITIALISE ANALYTICS PAGE
 // =========================================
 
@@ -799,7 +832,8 @@ async function initialiseAnalytics() {
     await Promise.all([
         loadOperationsAnalytics(),
         loadModelPerformance(),
-        loadModelStatus()
+        loadModelStatus(),
+        loadAiFeedbackAnalytics()
     ]);
 }
 

@@ -43,7 +43,7 @@ from app.db.migrations import ALEMBIC_INI
 from app.main import API_DOCS_URL, API_OPENAPI_URL, API_REDOC_URL, create_app
 
 
-HEAD_REVISION = "0006"
+HEAD_REVISION = "0007"
 
 # Test-only values; neither is a real secret.
 VALID_SECRET = "test-only-secret-key-" + "x" * 32

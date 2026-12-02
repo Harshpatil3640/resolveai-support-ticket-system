@@ -27,7 +27,7 @@ from app.scripts import create_agent as create_agent_module
 from app.services import user_service
 
 
-HEAD_REVISION = "0006"
+HEAD_REVISION = "0007"
 
 AGENT_PASSWORD = "StrongPassword123!"
 

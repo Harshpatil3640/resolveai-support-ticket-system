@@ -71,6 +71,17 @@ See [Ticket Assignment and Agent Workflow](#ticket-assignment-and-agent-workflow
 - "Why this suggestion?" (staff only): an exact, model-derived explanation
   of each prediction — the terms in the ticket that moved the model toward
   its top category or toward the runner-up, and the model's baseline.
+- The suggestion threshold in force when a prediction is made is stored
+  with it, so later changes to the setting never change whether it was a
+  suggestion. Older predictions, made before this was recorded, are
+  treated as historical.
+- Explicit staff review of AI suggestions (administrators, or the agent
+  the ticket is assigned to): **Accept** or **Correct**, recorded in an
+  append-only review history with the model version, the thresholds and a
+  check of whether the current model still reproduces the prediction.
+- AI feedback monitoring on the analytics page: how staff responded to
+  confident suggestions on real tickets. These are agent-agreement
+  figures, **not** model accuracy.
 
 ### Machine Learning
 - Dataset inspection and quality analysis.
@@ -140,6 +151,7 @@ resolveai-support-ticket-system/
 │   │   ├── user.py
 │   │   ├── ticket.py
 │   │   ├── ticket_event.py        # ticket history
+│   │   ├── ticket_ai_feedback.py  # staff reviews of AI suggestions
 │   │   └── revoked_token.py
 │   │
 │   ├── schemas/                   # admin, analytics, auth, ticket
@@ -147,10 +159,11 @@ resolveai-support-ticket-system/
 │   ├── services/
 │   │   ├── auth_service.py
 │   │   ├── ticket_service.py      # create, list, count, delete
-│   │   ├── ticket_workflow.py     # assignment, claim, status, edits, history
+│   │   ├── ticket_workflow.py     # assignment, claim, status, edits, history, AI reviews
 │   │   ├── user_service.py        # user administration
 │   │   ├── user_locking.py        # shared administrator row locks
-│   │   └── analytics_service.py
+│   │   ├── analytics_service.py
+│   │   └── ai_feedback_metrics.py # AI feedback monitoring figures
 │   │
 │   ├── scripts/
 │   │   ├── create_admin.py
@@ -171,7 +184,8 @@ resolveai-support-ticket-system/
 │       ├── 0003_ticket_assignment_and_events.py
 │       ├── 0004_ticket_messages.py
 │       ├── 0005_notifications.py
-│       └── 0006_ticket_prediction_model_version.py
+│       ├── 0006_ticket_prediction_model_version.py
+│       └── 0007_ticket_ai_feedback.py
 │
 ├── frontend/
 │   ├── index.html                 # sign-in
@@ -185,6 +199,8 @@ resolveai-support-ticket-system/
 │       ├── dashboard.js
 │       ├── tickets.js
 │       ├── ai_explanation.js      # "Why this suggestion?" panel (staff)
+│       ├── ai_feedback.js         # accept/correct AI review panel (staff)
+│       ├── ai_feedback_analytics.js # AI feedback monitoring section (staff)
 │       └── analytics.js
 │
 ├── ml/
@@ -413,9 +429,11 @@ reached the threshold.
 ### Confidence threshold and abstention
 
 `AI_CATEGORY_MIN_CONFIDENCE` (default **0.70**, any value from 0 to 1) is the
-lowest score shown as a suggestion. Staff responses include an
-`ai_suggestion` object derived from the stored score and the current
-setting:
+lowest score shown as a suggestion. When a prediction is stored, the value
+in force is stored with it (`prediction_min_confidence`, migration `0007`).
+Staff responses include an `ai_suggestion` object derived from the stored
+score and that recorded threshold; only historical predictions, made before
+the threshold was recorded, use the current setting:
 
 | `status` | Meaning | `category` |
 |---|---|---|
@@ -425,8 +443,9 @@ setting:
 
 The raw `predicted_category` and `prediction_confidence` stay in staff
 responses even below the threshold, so future evaluation can use them, but
-the interface shows only `ai_suggestion`. Because the state is derived when
-a ticket is read, changing the setting re-evaluates existing tickets.
+the interface shows only `ai_suggestion`. Changing the setting affects new
+predictions and the display of historical ones; a prediction with a
+recorded threshold keeps its state.
 
 **How 0.70 was chosen.** `python -m ml.analyse_confidence_threshold` writes
 [`reports/confidence_threshold_analysis.json`](reports/confidence_threshold_analysis.json).
@@ -521,11 +540,15 @@ public `/api/health` endpoint is unchanged and says nothing about the model.
 | `predicted_category` | Raw top label from the model | staff |
 | `prediction_confidence` | Raw, uncalibrated score of that label | staff |
 | `prediction_model_version` | Manifest version of the model that predicted | staff |
+| `prediction_min_confidence` | Suggestion threshold recorded with the prediction (`null`: no prediction, or historical) | staff |
 | `ai_suggestion` | Suggestion state shown in the interface | staff |
+| `ai_eligibility` | Whether the stored prediction was a suggestion: `suggested`, `below_threshold`, `historical` or `no_prediction` | staff |
+| `ai_feedback` | The current (latest) staff review of the suggestion, or `null` | staff |
 
 None of the prediction fields can be sent or edited by clients (`422`). An
 agent can change the final category without modifying the original
-prediction.
+prediction, either by editing the ticket or through an explicit review
+([Reviewing a suggestion](#reviewing-a-suggestion-staff-only)).
 
 ### Explaining a prediction (staff only)
 
@@ -605,22 +628,77 @@ Responses stay under 2 KB, terms are rendered as plain text only, and
 neither ticket text nor terms are logged; no coefficient, vocabulary or
 other model internal is ever returned.
 
-### Benchmark limitations, feedback and retraining
+### Reviewing a suggestion (staff only)
 
-The benchmark figures above and on the analytics page are **Bitext
-test-split results**, not real-world ResolveAI accuracy, and the analytics
-page says so. No live accuracy is reported: the live database has only a
-handful of tickets and no record of whether staff accepted a suggestion.
-Before real-world accuracy can be reported or the model retrained on
-ResolveAI data, the project needs:
+In the ticket details, staff who manage the ticket (an administrator, or
+the agent it is assigned to) see **Accept AI category** and **Correct…**
+under a confident suggestion. Other staff see the review status only;
+customers see nothing. The server enforces every rule.
 
-- an explicit accept/correct action that records staff feedback, with the
-  model version (planned for a later Phase 13 step);
-- a categorisation scheme that covers the tickets ResolveAI actually
-  receives, including categories outside the 11 Bitext labels;
-- enough staff-confirmed tickets per category (as a rule of thumb at least
-  50–100 each, plus a time-based held-out test set) before measuring or
-  retraining.
+- **Accept** sets the final category to the suggested label. If a
+  different final category is already set, the interface asks first.
+- **Correct** sets it to a category the staff member enters: one of the 11
+  labels (offered as suggestions) or any other text, 1–100 characters.
+  A "correction" equal to the suggestion (ignoring case and surrounding
+  spaces) is refused; accept it instead.
+- Each decision adds a row to an **append-only** review history
+  (`ticket_ai_feedback`); **Change review** adds another, and earlier rows
+  are kept. The ticket's current review is its latest. Repeating the
+  current decision changes nothing.
+- A ticket without a prediction, or below its recorded threshold, cannot be
+  reviewed. A historical prediction can be reviewed only while it is shown
+  as a suggestion under the current setting, and is reported separately.
+- Every review records the decision, the stored prediction (category,
+  score, model version), the prediction-time and review-time thresholds and
+  a **prediction check**: whether the current model, given the current
+  ticket text, still reproduces the stored prediction
+  (`matched_current_model`, `different_current_prediction`,
+  `model_version_unknown`, `model_version_different`, `model_unavailable`
+  or `check_failed`). A mismatch never proves the text was edited, and a
+  prediction without a recorded model version is never recomputed.
+- The panel notes "Current final category does not match the recorded AI
+  review." when the final category was later set to something else; it
+  compares two current values and implies no edit history.
+
+The review never changes the original prediction. Requests carry the
+ticket's `expected_version`; a stale request gets `409`. Each review is
+audited without the corrected category text
+([Audit Logging](#audit-logging)).
+
+### AI feedback monitoring and its limits
+
+The analytics page section **AI Feedback (agent reviews)**
+(`GET /api/analytics/ai-feedback`) shows how staff responded to confident
+suggestions on real tickets:
+
+- **Current cohort** (threshold recorded at prediction time): eligible and
+  below-threshold predictions, reviewed / not reviewed, accepted /
+  corrected (to a model label or outside the labels), implicit matches
+  (final category equals the prediction *without* a review; information
+  only, never counted as accepted), and review, acceptance and correction
+  rates.
+- **Historical cohort** (threshold never recorded): the same review counts
+  and acceptance and correction rates, but **no review rate**; it is never
+  combined with the current cohort.
+- Breakdowns by predicted category and model-score band (current cohort)
+  and by model version (both cohorts; predictions without a version are
+  "Unrecorded (before 13B)"), with a model-version filter.
+- Every rate is shown with its numerator and denominator; its value only
+  when **its own** denominator is at least 30, and correction rates with a
+  Wilson 95% interval only then.
+
+These figures describe **agent agreement, not model accuracy**: only
+suggestions above the threshold are reviewed, staff choose which tickets to
+review and see the suggestion before deciding, and final categories are
+not limited to the model's labels. The page repeats this disclaimer.
+
+The **Bitext benchmark** figures above, and in "AI Model Performance" on the
+analytics page, are synthetic test-split results, not real-world ResolveAI
+accuracy. Measuring real accuracy would need a separate evaluation: a
+random sample of all predictions (including those below the threshold),
+labelled by reviewers who do not see the suggestion, against a category
+scheme that covers real tickets, with enough cases per category. Nothing
+retrains the model automatically, and no retraining workflow exists yet.
 
 ## API Endpoints
 
@@ -656,6 +734,8 @@ attempts failed.
 | PATCH | `/api/tickets/{ticket_id}/status` | admin, assigned agent | Change the status |
 | GET | `/api/tickets/{ticket_id}/history` | admin, agent | Ticket activity history |
 | GET | `/api/tickets/{ticket_id}/ai-explanation` | admin, agent | Why the model ranked its prediction above the runner-up |
+| POST | `/api/tickets/{ticket_id}/ai-feedback` | admin, assigned agent | Accept or correct the AI suggestion ([Reviewing a suggestion](#reviewing-a-suggestion-staff-only)) |
+| GET | `/api/tickets/{ticket_id}/ai-feedback` | admin, agent | The ticket's AI review history, newest first |
 
 Ticket listing supports pagination (`skip`, `limit` up to 100), status,
 priority, category and text-search filters, and, for staff, the
@@ -671,6 +751,7 @@ priority, category and text-search filters, and, for staff, the
 | GET | `/api/analytics/operations` | Category, prediction and priority distributions and daily trends |
 | GET | `/api/analytics/model-performance` | Bitext benchmark evaluation of the model, with its disclaimer |
 | GET | `/api/analytics/model-status` | Whether the AI model is loaded, its version and the threshold |
+| GET | `/api/analytics/ai-feedback` | AI feedback monitoring (agent agreement, not accuracy); filter with `model_version=<version>` or `unrecorded_version=true` (not both) |
 
 ### Administration (admin only)
 
@@ -744,6 +825,39 @@ The corrected category is stored independently of the original AI
 prediction. Only an administrator or the agent the ticket is assigned to may
 edit it. `expected_version` is optional on this endpoint; when given, the
 edit is rejected with `409` if the ticket changed in the meantime.
+
+### Example: Review an AI Suggestion
+
+Endpoint:
+
+`POST /api/tickets/1/ai-feedback`
+
+Request body (accept):
+
+```json
+{
+  "decision": "accepted",
+  "expected_version": 2
+}
+```
+
+Request body (correct):
+
+```json
+{
+  "decision": "corrected",
+  "corrected_category": "Technical issue",
+  "expected_version": 2
+}
+```
+
+The response is the updated ticket (`StaffTicketRead`) with its new
+`category`, `version` and `ai_feedback`. Errors: `401` (not signed in),
+`403` (customer, or staff who do not manage the ticket), `404`, `409` (stale
+`expected_version`, or "This ticket has no AI suggestion to review."), `422`
+(invalid body, or a correction equal to the suggestion) and `503` ("AI
+review is currently unavailable." when the model's labels cannot be read to
+classify a correction).
 
 ### Input Limits and Request Errors
 
@@ -1207,14 +1321,31 @@ The schema is managed with Alembic migrations in `alembic/versions/`:
 | `0001` | Baseline schema (`users`, `tickets`, `revoked_tokens`) |
 | `0002` | `users.token_version` (session invalidation) |
 | `0003` | Ticket assignment (`assigned_to_user_id`, `assigned_at`), ticket `version`, and the `ticket_events` history table |
+| `0004` | The `ticket_messages` conversation table |
+| `0005` | The `notifications` table |
+| `0006` | `tickets.prediction_model_version` |
+| `0007` | `tickets.prediction_min_confidence` and the `ticket_ai_feedback` review table |
 
-The current code requires the database to be at `0003`. Check a database
-with `alembic current`.
+The current code requires the database to be at the head revision, `0007`.
+Check a database with `alembic current`.
 
-**Upgrading an existing database to `0003`:** stop the application, back up
-the database, then run `alembic upgrade head`. Existing users and tickets are
-preserved unchanged; existing tickets start unassigned at version 1 with no
-history. Follow the full procedure, including verification and recovery, in
+**Upgrading an existing database to `0007`:** stop the application, back up
+the database and verify the backup, rehearse the upgrade (and the downgrade)
+on a copy, then run `alembic upgrade head`. No table is rebuilt; existing
+tickets keep every value and receive `NULL` for the new threshold (no
+threshold is inferred for historical predictions), and no review is created
+for any existing ticket. Never downgrade a database that holds reviews
+without a backup: downgrading discards every review and every recorded
+threshold. See
+[docs/database-migrations.md](docs/database-migrations.md#9-upgrading-an-existing-database-to-0007).
+
+**Historical (Phase 7) — upgrading a database that is still below `0003`:**
+this is not the current upgrade procedure (that is the `0007` procedure
+above); it applies only to a database that has not yet reached `0003`. Such
+a database is upgraded by the same `alembic upgrade head`, after a backup.
+Existing users and tickets are preserved unchanged; existing tickets start
+unassigned at version 1 with no history. The full historical procedure,
+including verification and recovery, is in
 [docs/database-migrations.md](docs/database-migrations.md#8-upgrading-an-existing-database-to-0003).
 
 Brand-new database:
@@ -1651,6 +1782,7 @@ Ticket actions (`ticket_action` records; every record also contains
 | `ticket.claim` | An agent claims a ticket | `assignee_id` |
 | `ticket.status_change` | A status actually changes (`PATCH` or `/status`) | `status_before`, `status_after` |
 | `ticket.delete` | A ticket (and its history) is deleted | (none) |
+| `ticket.ai_feedback` | Staff accepted or corrected an AI suggestion (not logged for an identical repeat) | `decision`, `model_version` (never the corrected category or ticket text) |
 
 Authentication events (`auth_event` records):
 
@@ -1895,6 +2027,21 @@ inside the tests or stand-in objects, never the production artifact (which
 CI does not have) and never assert real-world accuracy; the one check
 against the production artifact is skipped when it is not provisioned.
 
+AI review and monitoring tests (Phase 13D) cover migration `0007`
+(`tests/test_migration_0007.py`), the model (`tests/test_ticket_ai_feedback_models.py`),
+the stored threshold and eligibility (`tests/test_ticket_prediction_threshold.py`,
+`tests/test_ai_eligibility.py`), prediction checks (`tests/test_prediction_check.py`),
+the review service and its SQLite concurrency races
+(`tests/test_ai_feedback_service.py`, `tests/test_ai_feedback_concurrency.py`),
+schemas and the API (`tests/test_ai_feedback_schemas.py`, `tests/test_ai_feedback_api.py`),
+the monitoring figures (`tests/test_ai_feedback_metrics.py`) and both
+frontend modules in headless Chrome (`tests/test_frontend_ai_feedback.py`,
+`tests/test_frontend_ai_feedback_analytics.py`):
+
+```cmd
+python -m pytest tests/test_ai_feedback_service.py tests/test_ai_feedback_concurrency.py tests/test_ai_feedback_api.py tests/test_ai_feedback_metrics.py -v
+```
+
 ## Reports and Evaluation Artefacts
 
 Aggregate evaluation results and confusion matrices are maintained in the `reports/` directory.
@@ -1911,8 +2058,9 @@ Individual validation and test error records are excluded because they contain o
 - The 11 labels are e-commerce topics; technical, IT and other helpdesk
   tickets have no matching label and are expected to fall below the
   confidence threshold.
-- No staff feedback is recorded yet, so real-world accuracy cannot be
-  measured.
+- Staff reviews of AI suggestions are recorded, but they measure agent
+  agreement with confident suggestions, not accuracy: real-world accuracy
+  has not been measured.
 - Production deployment should include evaluation on representative, independently collected customer-support data.
 
 ## Dataset Attribution and Licensing
@@ -1954,14 +2102,20 @@ Implemented:
   sign-in failures, bounded Argon2 concurrency and authentication audit
   events
 - Web frontend with role-specific dashboards, ticket management and analytics
-- Alembic migrations through revision `0006`
+- Exact, staff-only explanations of AI predictions
+- Recorded prediction-time suggestion thresholds; explicit staff
+  accept/correct reviews of AI suggestions with an append-only history;
+  AI feedback monitoring (agent agreement, not accuracy)
+- Alembic migrations through revision `0007` (each database must be
+  upgraded explicitly; see [Database Setup and Migrations](#database-setup-and-migrations))
 - Automated API and integration tests
 
 Further development:
 - Admin user-management page in the web frontend (the API exists)
-- Staff accept/correct feedback on AI suggestions, then model monitoring
-  and a retraining workflow
-- Evaluation using real-world support-ticket data
+- A blind, randomly sampled evaluation of the model on real tickets
+  (required before any accuracy claim)
+- A category scheme covering real tickets, and a reviewed (never
+  automatic) retraining workflow
 - Concurrency testing of admin and ticket workflow changes against a live
   PostgreSQL server (PostgreSQL is not yet a supported database)
 - A persistent (database-backed) audit trail

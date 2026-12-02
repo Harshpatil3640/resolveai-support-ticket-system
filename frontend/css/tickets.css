@@ -219,6 +219,98 @@
 }
 
 /* =========================================
+   AI REVIEW (STAFF ONLY)
+========================================= */
+
+.ai-feedback {
+    margin-top: 4px;
+    padding: 10px 14px 12px;
+    border: 1px solid #e9edf3;
+    border-radius: 10px;
+    background: #fbfcfe;
+    font-size: 13px;
+    overflow-wrap: anywhere;
+}
+
+.ai-feedback-heading {
+    margin-bottom: 6px;
+    color: #4779e8;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.ai-feedback-body p {
+    margin-bottom: 6px;
+}
+
+.ai-feedback-status {
+    font-weight: 600;
+}
+
+.ai-feedback-count,
+.ai-feedback-check,
+.ai-feedback-note {
+    color: #6b778c;
+}
+
+.ai-feedback-warning {
+    padding: 6px 10px;
+    border-left: 3px solid #e0a106;
+    background: #fff8e6;
+    color: #7a5a00;
+}
+
+.ai-feedback-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 6px;
+}
+
+.ai-feedback-actions .btn-link {
+    padding-left: 0;
+}
+
+.ai-feedback-form {
+    margin-top: 6px;
+    max-width: 100%;
+}
+
+.ai-feedback-input {
+    width: 100%;
+}
+
+.ai-feedback-notice {
+    margin: 8px 0 0;
+    font-size: 13px;
+}
+
+.ai-feedback-notice-danger {
+    color: #b42318;
+}
+
+.ai-feedback-notice-warning {
+    color: #7a5a00;
+}
+
+.ai-feedback-notice-muted {
+    color: #6b778c;
+}
+
+@media (max-width: 575.98px) {
+
+    .ai-feedback-actions .btn {
+        flex: 1 1 100%;
+        min-height: 44px;
+    }
+
+    .ai-feedback-actions .btn-link {
+        flex-basis: auto;
+    }
+
+}
+
+/* =========================================
    AI EXPLANATION (STAFF ONLY)
 ========================================= */
 

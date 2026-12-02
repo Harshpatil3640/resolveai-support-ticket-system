@@ -101,6 +101,9 @@ let activeTicket = null;
 // Staff-only AI explanation panel in the details modal (ai_explanation.js).
 let aiExplanationPanel = null;
 
+// Staff-only AI review panel in the details modal (ai_feedback.js).
+let aiFeedbackPanel = null;
+
 // Snapshot of the ticket taken when the edit form was opened.
 let editSnapshot = null;
 
@@ -720,6 +723,9 @@ function getTicketDetailsModal() {
                                 <p id="detailConfidence" class="mb-0"></p>
                             </div>
 
+                            <!-- STAFF: AI REVIEW (ai_feedback.js) -->
+                            <div class="col-12 d-none" id="detailAiFeedbackGroup"></div>
+
                             <!-- STAFF: AI EXPLANATION (ai_explanation.js) -->
                             <div class="col-12 d-none" id="detailAiExplanationGroup"></div>
 
@@ -1246,6 +1252,25 @@ function getTicketDetailsModal() {
 
     }
 
+    // Staff: accept or correct the AI suggestion (the server enforces
+    // who may and when).
+    const feedbackGroup = modal.querySelector("#detailAiFeedbackGroup");
+
+    if (feedbackGroup && window.ResolveAIFeedback) {
+
+        aiFeedbackPanel = window.ResolveAIFeedback.createPanel({
+            request: (url, options) =>
+                apiRequest(url, options, "Unable to record the AI review."),
+            confirm: message => window.confirm(message),
+            formatDate: formatDateTime,
+            onUpdated: applyAiFeedbackUpdate,
+            onConflict: reloadActiveTicket
+        });
+
+        feedbackGroup.append(aiFeedbackPanel.element);
+
+    }
+
     // Bootstrap displays the modal only after its backdrop has faded in,
     // so a conversation that loaded sooner is scrolled to its latest
     // message once the modal is shown.
@@ -1263,6 +1288,7 @@ function getTicketDetailsModal() {
             agentRequestId++;
             closeConversation();
             aiExplanationPanel?.setTicket(null);
+            aiFeedbackPanel?.setTicket(null);
             showTicketReadOnlyMode();
         }
     );
@@ -1346,6 +1372,19 @@ function populateTicketDetails(ticket) {
         ?.classList.toggle("d-none", !showExplanation);
 
     aiExplanationPanel?.setTicket(showExplanation ? ticket : null);
+
+    // The review panel is staff-only too; only managers get its buttons.
+    const showFeedback = Boolean(
+        isStaff(currentUser) && aiFeedbackPanel && ticket.ai_eligibility
+    );
+
+    getModalElement("detailAiFeedbackGroup")
+        ?.classList.toggle("d-none", !showFeedback);
+
+    aiFeedbackPanel?.setTicket(
+        showFeedback ? ticket : null,
+        { canManage: showFeedback && canEditTicket(ticket) }
+    );
 
     const details = {
 
@@ -1828,6 +1867,45 @@ async function saveTicketChanges(event) {
         saveButton.textContent = "Save Changes";
 
     }
+
+}
+
+
+// =========================================
+// AI REVIEW RECORDED
+// =========================================
+
+// The review panel recorded a decision: show the returned ticket (its new
+// category, version and review) without another request.
+async function applyAiFeedbackUpdate(updated) {
+
+    try {
+
+        assertTicketResponse(updated);
+
+    } catch (error) {
+
+        showTicketDetailsMessage(error.message, "danger");
+        return;
+
+    }
+
+    // The modal may have moved on to another ticket meanwhile.
+    if (!activeTicket || activeTicket.id !== updated.id) {
+        await loadTickets();
+        return;
+    }
+
+    activeTicket = updated;
+    editSnapshot = null;
+
+    renderTicketDetails(activeTicket);
+
+    showTicketDetailsMessage(
+        `AI review recorded for ticket #${activeTicket.id}.`
+    );
+
+    await loadTickets();
 
 }
 
